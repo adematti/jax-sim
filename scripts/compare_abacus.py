@@ -283,40 +283,69 @@ def measure(names, z=0.8, kstep=0.005, los='z', dtype='f8'):
     return results
 
 
-def plot(results, fn=None, z=0.8):
-    """Power spectrum, transfer function and cross-correlation coefficient, against AbacusSummit."""
+# the reference is a subsample of AbacusSummit: 9.90685e9 particles, exactly 3% of 6912^3
+shotnoise = boxsize**3 / 9.90685e9
+
+
+def error(pk, pk_cross, pk_ref, shot=shotnoise):
+    r"""
+    :math:`T`, :math:`r`, and :math:`E = \langle |\delta - \delta_\mathrm{true}|^2 \rangle / P_\mathrm{true}`.
+
+    ``shot`` is subtracted from the *reference* power alone. The subsample's discreteness is
+    uncorrelated with everything the simulation knows, so it inflates :math:`P_\mathrm{ref}` but not
+    the cross spectrum. That subtraction is what makes :math:`E` the error against the *true* field:
+    literally :math:`\langle |\delta - \delta_\mathrm{ref}|^2 \rangle = P + P_\mathrm{ref} - 2 P_\times`
+    is :math:`1/n` for a perfect simulation, not zero --- no simulation reproduces the reference's
+    own noise --- whereas the corrected one vanishes, consistently with :math:`T = r = 1`.
+    """
+    pk_ref = pk_ref - shot
+    T, r = np.sqrt(pk / pk_ref), pk_cross / np.sqrt(pk * pk_ref)
+    return T**2 - 2. * r * T + 1., r, T
+
+
+def plot(results, fn=None, z=0.8, dpi=200):
+    """Three panels against AbacusSummit: the error, the correlation, the amplitude."""
     from matplotlib import pyplot as plt
 
-    labels = {'1lpt': '1LPT (Zel\'dovich)', '2lpt': '2LPT', '3lpt': '3LPT', 'pm': f'BullFrog, {nsteps:d} steps'}
+    labels = {'1lpt': "1LPT (Zel'dovich)", '2lpt': '2LPT', '3lpt': '3LPT', 'pm': f'BullFrog, {nsteps:d} steps'}
     colors = {'1lpt': 'C0', '2lpt': 'C1', '3lpt': 'C2', 'pm': 'C3'}
     k, pk_ref = results['k'], results['pk_ref']
     names = [name for name in labels if name in results]
 
-    fig, axes = plt.subplots(3, 1, figsize=(6, 9), sharex=True, gridspec_kw={'height_ratios': [1.4, 1, 1]})
-    axes[0].loglog(k, pk_ref, color='k', lw=1.5, label='AbacusSummit')
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.4))
     for name in names:
-        axes[0].loglog(k, results[name]['pk'], color=colors[name], lw=1., label=labels[name])
-        # T = sqrt(P / P_ref): the amplitude of the field, at fixed phases
-        axes[1].semilogx(k, np.sqrt(results[name]['pk'] / pk_ref), color=colors[name], lw=1.)
-        # r: how much of the reference field is actually reproduced, mode by mode
-        r = results[name]['pk_cross'] / np.sqrt(results[name]['pk'] * pk_ref)
-        axes[2].semilogx(k, r, color=colors[name], lw=1.)
-    for ax, value in zip(axes[1:], [1., 1.]):
-        ax.axhline(value, color='k', ls=':', lw=1.)
-    axes[0].set_ylabel(r'$P(k)$ [$(\mathrm{Mpc}/h)^3$]')
-    axes[1].set_ylabel(r'$T(k) = \sqrt{P / P_\mathrm{ref}}$')
-    axes[2].set_ylabel(r'$r(k)$')
-    axes[2].set_xlabel(r'$k$ [$h/\mathrm{Mpc}$]')
-    axes[1].set_ylim(0.7, 1.15)
-    axes[2].set_ylim(0.9, 1.005)
-    axes[0].legend(frameon=False, fontsize=9)
-    axes[0].set_title(rf'AbacusSummit ${ic_meshsize:d}^3$ initial conditions, $z = {z:.1f}$', fontsize=10)
-    fig.align_ylabels()
+        E, r, T = error(results[name]['pk'], results[name]['pk_cross'], pk_ref)
+        style = dict(color=colors[name], lw=1.6, label=labels[name])
+        for ax, value in zip(axes, [E, r, T]):
+            ax.plot(k, value, **style)
+
+    axes[0].set_yscale('log')
+    axes[0].set_ylim(1e-5, 1e-1)
+    axes[0].set_ylabel(r'$E = \langle |\delta - \delta_\mathrm{true}|^2 \rangle / P_\mathrm{true}$')
+    axes[0].set_title('error', fontsize=11)
+    axes[0].legend(fontsize=9, loc='lower right')
+    axes[1].set_ylabel(r'$r = P_\times / \sqrt{P P_\mathrm{true}}$')
+    axes[1].set_ylim(0.95, 1.0005)
+    axes[1].set_title('correlation', fontsize=11)
+    axes[2].set_ylabel(r'$T = \sqrt{P / P_\mathrm{true}}$')
+    axes[2].set_ylim(0.8, 1.03)
+    axes[2].axhline(1., color='k', lw=0.8, alpha=0.3)
+    axes[2].set_title('amplitude', fontsize=11)
+    for ax in axes:  # linear in k, as the error is what the small scales cost
+        ax.set_xlim(0., 0.9)
+        ax.set_xlabel(r'$k$ [$h/\mathrm{Mpc}$]')
+        ax.grid(True, alpha=0.25, which='both')
+    axes[0].text(0.03, 0.965, r'$P_\mathrm{true} = P_\mathrm{ref} - 1/n$, ' +
+                 r'$\langle |\delta - \delta_\mathrm{true}|^2 \rangle = \langle |\delta - \delta_\mathrm{ref}|^2 \rangle - 1/n$',
+                 transform=axes[0].transAxes, fontsize=8.5, va='top')
+    fig.suptitle(rf'AbacusSummit ${ic_meshsize:d}^3$ initial conditions, evolved at '
+                 rf'${int(round(ic_meshsize * oversampling)):d}^3$, at $z = {z:.1f}$', fontsize=12)
     fig.tight_layout()
     if fn is not None:
         Path(fn).parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(fn, dpi=200, bbox_inches='tight')
-        log(f'Saved {fn}.')
+        fig.savefig(fn, dpi=dpi, bbox_inches='tight')
+        fig.savefig(str(fn).replace('.png', '.pdf'), bbox_inches='tight')
+        log(f'Saved {fn} (and .pdf).')
     return fig
 
 

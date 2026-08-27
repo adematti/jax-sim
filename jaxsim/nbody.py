@@ -5,7 +5,7 @@ The time variable is the linear growth factor :math:`D_{1}`, and the state is
 :math:`(x, v = dx / dD_{1})`. Each step is a kick-drift-kick (or drift-kick-drift) sequence
 whose kick operator is *exact at second order in perturbation theory*, following
 
-* **BullFrog**, `List, Hahn & Rampf 2024 <https://arxiv.org/abs/2409.19049>`_:
+* **BullFrog**, `Rampf, List & Hahn 2024 <https://arxiv.org/abs/2409.19049>`_:
   a single step from :math:`D_{1} = 0` reproduces 2LPT exactly, and the scheme converges
   to the N-body solution as the number of steps increases.
 * **FastPM**, `Feng et al. 2016 <https://arxiv.org/abs/1603.00476>`_: the kick operator
@@ -41,7 +41,7 @@ _force2_coeff = -1.
 
 def alpha_bullfrog(background, growth, dgrowth):
     r"""
-    BullFrog kick coefficient, `List, Hahn & Rampf 2024 <https://arxiv.org/abs/2409.19049>`_.
+    BullFrog kick coefficient, `Rampf, List & Hahn 2024 <https://arxiv.org/abs/2409.19049>`_.
 
     It is the coefficient for which the kick maps the exact 2LPT velocity at the beginning of the step
     onto the exact 2LPT velocity at its end: writing the drifted state as
@@ -75,7 +75,7 @@ def alpha_bullfrog(background, growth, dgrowth):
 
 def alpha_fastpm(background, growth, dgrowth):
     r"""
-    FastPM kick coefficient, Eq. 3.16 of `List, Hahn & Rampf 2024 <https://arxiv.org/abs/2409.19049>`_,
+    FastPM kick coefficient, Eq. 3.16 of `Rampf, List & Hahn 2024 <https://arxiv.org/abs/2409.19049>`_,
     equivalent to `Feng et al. 2016 <https://arxiv.org/abs/1603.00476>`_. See :func:`alpha_bullfrog` for parameters.
     """
     def coeff(growth):

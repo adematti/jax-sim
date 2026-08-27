@@ -8,7 +8,7 @@ Particles start on a regular grid of Lagrangian positions :math:`q` and are disp
 with :math:`\nabla \cdot \Psi^{(1)} = -\delta_\mathrm{lin}`, :math:`\nabla \cdot \Psi^{(2)} = \delta^{(2)}`,
 :math:`\delta^{(2)} = \sum_{i < j} \left( \phi_{,ii} \phi_{,jj} - \phi_{,ij}^{2} \right)`,
 :math:`\nabla^{2} \phi = \delta_\mathrm{lin}`, and :math:`D_{2} \simeq -3/7 D_{1}^{2}`
-(see e.g. Eq. 3.5 and 3.7 of `List & Hahn 2024 <https://arxiv.org/abs/2409.19049>`_,
+(see e.g. Eq. 3.5 and 3.7 of `Rampf, List & Hahn 2024 <https://arxiv.org/abs/2409.19049>`_,
 or Eq. 2 and 3 of `Jenkins 2010 <https://arxiv.org/abs/0910.0258>`_).
 
 Velocities are the derivative of the position with respect to the growth factor,

@@ -84,7 +84,7 @@ The fields are `mattrs` (the mesh to paint to, when what is passed around is pos
 Both solvers step uniformly in the growth factor `D1`, with a drift-kick-drift sequence whose kick reads
 `v -> alpha v + (1 - alpha) F / (D1 + dD1 / 2)`:
 
-- **BullFrog** ([List, Hahn & Rampf 2024](https://arxiv.org/abs/2409.19049)): `alpha` is chosen such that
+- **BullFrog** ([Rampf, List & Hahn 2024](https://arxiv.org/abs/2409.19049)): `alpha` is chosen such that
   the kick is exact for 2LPT. A single step from `D1 = 0` reproduces 2LPT, so the simulation can be started
   at `a_init = 0`, where the initial conditions are trivial.
 - **FastPM** ([Feng et al. 2016](https://arxiv.org/abs/1603.00476)): the kick is exact for the Zel'dovich
