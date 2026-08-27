@@ -1,0 +1,20 @@
+[build-system]
+requires = [
+    "setuptools>=61",
+    "wheel",
+    "pip>=21.2",
+]
+
+[project]
+name = "jaxsim"
+authors = [{name = "Arnaud de Mattia"}]
+description = "JAX-powered particle-mesh cosmological simulations"
+version = "0.0.1"
+dependencies = ["jax", "jax-power @ git+https://github.com/adematti/jax-power"]
+readme = "README.md"
+requires-python = ">=3.10"
+urls = {Repository = "https://github.com/adematti/jax-sim"}
+classifiers = ["Programming Language :: Python :: 3"]
+
+[tool.setuptools]
+packages = ["jaxsim"]

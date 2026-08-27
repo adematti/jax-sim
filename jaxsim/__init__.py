@@ -1,0 +1,138 @@
+r"""
+jaxsim: JAX-powered particle-mesh cosmological simulations, built on jaxpower.
+
+:class:`SimAttrs` gathers the settings of the numerical scheme --- painting, the potential solve,
+the force reading --- as :class:`jaxpower.MeshAttrs` gathers those of the mesh. Every solver takes
+one, so that a setting is named once, a misspelled one is an error rather than a silently ignored
+keyword, and the scheme of a run is a single object to hold on to, print, or clone with a change.
+"""
+
+from dataclasses import dataclass, fields
+from typing import Callable
+
+from jaxpower import MeshAttrs
+
+
+class _Attrs(object):
+    """Frozen settings, built from an instance, a dict, or nothing, and updated by keyword."""
+
+    def __init__(self, attrs=None, **kwargs):
+        if isinstance(attrs, self.__class__):
+            attrs = {field.name: getattr(attrs, field.name) for field in fields(self)}
+        elif attrs is None:
+            attrs = {}
+        elif not isinstance(attrs, dict):
+            raise ValueError('{} takes an instance, a dict, or nothing, not {}'.format(self.__class__.__name__, attrs))
+        names = [field.name for field in fields(self)]
+        values = dict(attrs, **kwargs)
+        unknown = [name for name in values if name not in names]
+        if unknown:
+            raise ValueError('unknown setting(s) {}, choose from {}'.format(unknown, names))
+        for name, value in values.items():
+            object.__setattr__(self, name, value)
+
+    def clone(self, **kwargs):
+        """Return a copy of these settings, with the input ones updated."""
+        return self.__class__(self, **kwargs)
+
+    # settings are the key of the caches that keep the solvers from recompiling, so they must hash
+    # and compare --- which the mesh attributes they carry do not, holding arrays as they do
+    def __hash__(self):
+        return hash(repr(self))
+
+    def __eq__(self, other):
+        return isinstance(other, self.__class__) and repr(self) == repr(other)
+
+
+@dataclass(frozen=True, init=False, eq=False)
+class PyramidAttrs(_Attrs):
+    """
+    Settings of the multi-scale force solve, see :mod:`~jaxsim.pyramid`.
+
+    Parameters
+    ----------
+    levels : int, default=0
+        Number of halvings of the resolution for the long range solve, 0 for a single global solve
+        (2, i.e. a four times coarser mesh, is FlowPM's default).
+    halo : int, default=16
+        Halo in cells of the local short range solve.
+    order : int, default=6
+        B-spline order of the reduction between levels.
+    antialias : int, default=2
+        Anti-aliasing order of that reduction.
+    local : bool, default=None
+        Whether to solve the short range on each device separately. Defaults to ``True``
+        when the mesh is sharded, which is the point of the scheme.
+    """
+    levels: int = 0
+    halo: int = 16
+    order: int = 6
+    antialias: int = 2
+    local: bool | None = None
+
+    def __init__(self, attrs=None, **kwargs):
+        # a bare number is the number of levels, which is all most callers have to say
+        if isinstance(attrs, (int, bool)):
+            attrs = {'levels': int(attrs)}
+        super().__init__(attrs, **kwargs)
+
+    def __bool__(self):
+        """Whether the pyramid is used at all."""
+        return self.levels > 0
+
+
+@dataclass(frozen=True, init=False, eq=False)
+class SimAttrs(_Attrs):
+    r"""
+    Settings of the numerical scheme, shared by the LPT and particle-mesh solvers.
+
+    Parameters
+    ----------
+    mattrs : MeshAttrs, default=None
+        Mesh the particles are painted to. Required only when what is passed around is positions
+        rather than a mesh, which already carries its own.
+    resampler : str, callable, default='cic'
+        Resampler, used both to paint the particles and to read the forces back,
+        one of ['ngp', 'cic', 'tsc', 'pcs'].
+    compensate : bool, default=False
+        Whether to deconvolve the painting *and* reading windows, see :func:`~jaxsim.utils.paint`.
+    interlacing : int, default=1
+        Number of interlaced grids the particles are painted to, 1 meaning none.
+    halo_add : int, default=0
+        Extra halo cells when painting a sharded mesh, on top of the resampler's own:
+        it must cover the distance particles have moved out of the slab they are stored in.
+    gradient_order : int, default=None
+        Order of the finite-difference gradient (and Hessian) kernels, ``None`` for the spectral ones.
+    laplace_order : int, default=None
+        Order of the finite-difference Laplace kernel, ``None`` for the spectral one.
+    smoothing : float, default=0.
+        Gaussian smoothing radius applied to the potential. This is *not* the smoothing that splits
+        the scales of augmented LPT, which is an argument of :func:`~jaxsim.lpt.alpt` itself.
+    pyramid : PyramidAttrs, int, dict, default=None
+        Multi-scale force solve, see :class:`PyramidAttrs`. A bare number is its number of levels.
+    """
+    mattrs: MeshAttrs = None
+    resampler: str | Callable = 'cic'
+    compensate: bool = False
+    interlacing: int = 1
+    halo_add: int = 0
+    gradient_order: int | None = None
+    laplace_order: int | None = None
+    smoothing: float = 0.
+    pyramid: PyramidAttrs = PyramidAttrs()
+
+    def __init__(self, attrs=None, **kwargs):
+        super().__init__(attrs, **kwargs)
+        object.__setattr__(self, 'pyramid', PyramidAttrs(self.pyramid))
+
+
+from .background import Background
+from .lpt import lpt, alpt, compute_forces, compute_lpt_sources, compute_potential, compute_lpt2_source, compute_lpt_displacements, compute_alpt_sources, compute_sc_delta
+from .nbody import nbody, make_step, alpha_bullfrog, alpha_fastpm
+from .utils import generate_grid_positions, rsd_positions, velocity_to_peculiar, paint, read
+from .pyramid import reduce_mesh, expand_mesh, iter_pyramid_forces
+from .ic import generate_gaussian_mesh
+from .lensing import ConvergenceMap
+from . import kernels
+
+__version__ = '0.0.1'
