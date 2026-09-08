@@ -15,7 +15,7 @@ Velocities are the derivative of the position with respect to the growth factor,
 :math:`v = dx / dD_{1}`, which is the natural time variable of the solvers in :mod:`~jaxsim.nbody`.
 """
 
-from functools import lru_cache, partial
+from functools import partial
 from typing import Callable
 
 import numpy as np
@@ -329,23 +329,9 @@ def lpt(mesh, positions=None, background=None, a: float=1., order: int=2, with_v
     simattrs = SimAttrs(simattrs, **kwargs)
     attrs = mesh.attrs
     sources = compute_lpt_sources(mesh, background=background, a=a, order=order, with_velocity=with_velocity, simattrs=simattrs)
-    donate = positions is None
-    if donate:  # created after the sources: it is the largest array around
+    if positions is None:  # created after the sources: it is the largest array around
         positions = generate_grid_positions(attrs)
-    return _jitted_displace(with_velocity=with_velocity, donate=donate, simattrs=simattrs)(sources, positions)
-
-
-@lru_cache(maxsize=32)
-def _jitted_displace(with_velocity: bool=True, donate: bool=False, simattrs=None):
-    """
-    Return the jitted :func:`_displace`, cached on its (static) options.
-
-    Jitted for the memory: the displacement updates one component of the particle array at a time,
-    and under a jit XLA reuses the input buffer instead of allocating a copy per component. With
-    ``donate``, the caller's positions are donated too, and must not be used afterwards.
-    """
-    fun = partial(_displace, with_velocity=with_velocity, simattrs=simattrs)
-    return jax.jit(fun, donate_argnums=(1,) if donate else ())
+    return _displace(sources, positions, with_velocity=with_velocity, simattrs=simattrs)
 
 
 def _displace(sources, positions, with_velocity: bool=True, simattrs=None):
@@ -355,6 +341,14 @@ def _displace(sources, positions, with_velocity: bool=True, simattrs=None):
     Forces are read at the *input* positions, so the displacement is only applied once all
     components have been read. A ``None`` displacement source leaves positions untouched
     (which is the case of initial conditions at :math:`D_{1} = 0`).
+
+    Not jitted on its own, and deliberately so. Under a jit the component-wise update happens in
+    place instead of copying the particle array once per component, which on a single device is
+    worth exactly that array (512^3: 21.47 GB against 23.09). Sharded it is worth less than nothing:
+    7.57 GB a device against 7.01 at 512^3 over four, 26.73 against 23.10 at 768^3, the penalty
+    growing with the mesh --- and an ``optimization_barrier`` between the components does not
+    recover it, so what XLA keeps live is not simply the three of them overlapping. Sharded is where
+    memory binds, so this is left to whatever the caller jits.
 
     Returns the displaced positions and, if ``with_velocity``, the velocities.
     """
@@ -604,7 +598,6 @@ def alpt(mesh, positions=None, background=None, a: float=1., order: int=2, smoot
     attrs = mesh.attrs
     sources = compute_alpt_sources(mesh, background=background, a=a, order=order, smoothing=smoothing,
                                    regularize=regularize, with_velocity=with_velocity, simattrs=simattrs)
-    donate = positions is None
-    if donate:  # created after the sources: it is the largest array around
+    if positions is None:  # created after the sources: it is the largest array around
         positions = generate_grid_positions(attrs)
-    return _jitted_displace(with_velocity=with_velocity, donate=donate, simattrs=simattrs)(sources, positions)
+    return _displace(sources, positions, with_velocity=with_velocity, simattrs=simattrs)

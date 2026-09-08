@@ -29,8 +29,9 @@ if __name__ == '__main__':
     print('\n  {:>8s} {:>10s} {:>10s} {:>10s} {:>12s}'.format('eps', 'c3a/D3a', 'c3b/D3b', 'c3c/D3c', 'unexplained'))
     for eps in epsilons:
         scaled = eps * mesh
-        ref = nbody(scaled, positions, background=background, a=1., a_init=0., nsteps=40,
-                    solver='bullfrog', lpt_resampler=kwargs['resampler'], **kwargs)[0]
+        state = lpt(scaled, positions, background=background, a=0., order=2, **kwargs)
+        ref = nbody(state, background=background, a=1., a_init=0., nsteps=40,
+                    solver='bullfrog', mattrs=mattrs, **kwargs)[0]
         two = lpt(scaled, positions, background=background, a=1., order=2, **kwargs)[0]
         residual = np.asarray(ref - two)   # the third order displacement, at small eps
 

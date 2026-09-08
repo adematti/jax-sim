@@ -60,8 +60,9 @@ def test_3lpt_beats_2lpt():
     epsilons = [1., 0.5, 0.25]
     for eps in epsilons:
         # many steps: the particle mesh is then the converged dynamics, to the accuracy of its force
-        ref = nbody(eps * mesh, positions, background=background, a=1., a_init=0., nsteps=40,
-                    solver='bullfrog', lpt_resampler=kwargs['resampler'], **kwargs)[0]
+        state = lpt(eps * mesh, positions, background=background, a=0., order=2, **kwargs)
+        ref = nbody(state, background=background, a=1., a_init=0., nsteps=40,
+                    solver='bullfrog', mattrs=mattrs, **kwargs)[0]
         two = lpt(eps * mesh, positions, background=background, a=1., order=2, **kwargs)[0]
         three = lpt(eps * mesh, positions, background=background, a=1., order=3, **kwargs)[0]
         err2 = np.std(two - ref)

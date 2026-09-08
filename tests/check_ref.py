@@ -16,8 +16,9 @@ if __name__ == '__main__':
         two = lpt(eps * mesh, positions, background=background, a=1., order=2, **kwargs)[0]
         refs = {}
         for nsteps in [40, 80]:
-            refs[nsteps] = nbody(eps * mesh, positions, background=background, a=1., a_init=0., nsteps=nsteps,
-                                 solver='bullfrog', lpt_resampler=kwargs['resampler'], **kwargs)[0]
+            state = lpt(eps * mesh, positions, background=background, a=0., order=2, **kwargs)
+            refs[nsteps] = nbody(state, background=background, a=1., a_init=0., nsteps=nsteps,
+                                 solver='bullfrog', mattrs=mattrs, **kwargs)[0]
         res = np.std(np.asarray(refs[80] - two))
         drift = np.std(np.asarray(refs[80] - refs[40]))
         print('  {:6.3f} {:10d} {:12.3e} {:12.3e} {:12.3e}'.format(eps, 80, res, drift, res / eps**3))

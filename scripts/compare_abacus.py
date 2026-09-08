@@ -84,8 +84,12 @@ fft_backend = 'jaxdecomp' if sharded else 'jax'
 # have moved out of the slab they are stored in, which at z = 0.8 is a few tens of Mpc/h
 halo = 16
 
-# the coarsest AbacusSummit initial grid, and the resolution everything is compared at
+# the coarsest AbacusSummit initial grid, at which the reference is painted
 ic_meshsize = 576
+# the resolution the comparison is made at, and from which the initial field is taken: the default
+# is the reference's own. A coarser one is the interesting case, since it is what a bigger box at
+# fixed cost means --- 144 in this 2 Gpc/h box is the 13.9 Mpc/h cell of an 8 Gpc/h box at 576^3
+meshsize = ic_meshsize
 # the settings the accuracy study settled on, see the module docstring
 oversampling = 1.5
 nsteps = 20
@@ -102,8 +106,9 @@ def get_sim_name(cosmo: int=0, phase: int=0):
     return f'AbacusSummit_base_c{cosmo:03d}_ph{phase:03d}'
 
 
-def get_fn(name, meshsize=ic_meshsize, z=0.8, **kwargs):
+def get_fn(name, meshsize=None, z=0.8, **kwargs):
     """Path of input data, or of cached outputs."""
+    meshsize = globals()['meshsize'] if meshsize is None else meshsize
     sim = get_sim_name(**kwargs)
     if name == 'ic':
         return public_dir / 'ic' / sim / f'ic_dens_N{meshsize:d}.asdf'
@@ -183,9 +188,13 @@ def resize_mesh(mesh, meshsize):
                 value = jnp.concatenate([low, jnp.zeros(shape, dtype=value.dtype), high], axis=axis)
             else:
                 value = jnp.concatenate([low, high], axis=axis)
-    # the transforms are unnormalized one way and by 1 / N the other, so a change of size rescales
+    # the transforms are unnormalized one way and by 1 / N the other, so a change of size rescales.
+    # The factor is cast: `np.prod` returns an int64, hence a *strongly* typed float64 ratio, which
+    # would promote a single-precision mesh's values while leaving its attributes at f4 --- the same
+    # trap the growth factors are cast against in `jaxsim.lpt`. Harmless without x64, since the
+    # double is downcast there, and silent with it until something reads a dtype from the attributes
     toret = ComplexMeshField(value, attrs=attrs.clone(meshsize=meshsize)).c2r()
-    return toret * (np.prod(meshsize) / np.prod(attrs.meshsize))
+    return toret * np.asarray(np.prod(meshsize) / np.prod(attrs.meshsize), dtype=attrs.rdtype)
 
 
 def to_delta(mesh):
@@ -231,24 +240,25 @@ def get_sims():
 def run_sim(name, config, z=0.8, dtype='f8', save=True):
     """Run one simulation from the AbacusSummit initial conditions, and paint it."""
     a = 1. / (1. + z)
-    meshsize = int(round(ic_meshsize * oversampling))
     background = get_background()
-    # the initial field, at its own resolution, zero-padded up to the particle grid
+    # the initial field, truncated to the resolution compared at, then zero-padded up to the
+    # particle grid: the run is refined without being given any new initial information
     mesh = resize_mesh(read_ic_mesh(dtype=dtype), meshsize)
+    mesh = resize_mesh(mesh, int(round(meshsize * oversampling)))
     log(f'{name}: initial mesh {mesh.shape}, sigma(delta_lin, a = 1) = {mesh.std():.4f}')
 
     t0 = time.time()
     if config['kind'] == 'lpt':
         positions = lpt(mesh, background=background, a=a, order=config['order'], with_velocity=False, simattrs=lpt_simattrs)[0]
     else:  # BullFrog, exact at second order, hence started from a = 0
-        positions = nbody(mesh, background=background, a=a, a_init=0., nsteps=config['nsteps'], solver='bullfrog',
-                          simattrs=pm_simattrs, resampler=pm_simattrs.resampler, compensate=pm_simattrs.compensate)[0]
+        positions = nbody(mesh, background=background, a=a, a_init=0., nsteps=config['nsteps'],
+                          solver='bullfrog', simattrs=pm_simattrs)[0]
     del mesh
     jax.block_until_ready(positions)
     log(f'{name}: ran in {time.time() - t0:.1f} s.')
 
-    # painted back at the reference resolution, which is where the comparison is made
-    attrs = MeshAttrs(meshsize=ic_meshsize, boxsize=boxsize, boxcenter=0., dtype=dtype, fft_backend=fft_backend)
+    # painted back at the resolution the comparison is made at
+    attrs = MeshAttrs(meshsize=meshsize, boxsize=boxsize, boxcenter=0., dtype=dtype, fft_backend=fft_backend)
     mesh = to_delta(paint(positions, attrs, halo_add=halo if sharded else 0, **paint_kw))
     del positions
     log(f'{name}: done in {time.time() - t0:.1f} s, sigma(delta) = {mesh.std():.4f}.')
@@ -260,15 +270,16 @@ def run_sim(name, config, z=0.8, dtype='f8', save=True):
     return mesh
 
 
-def load_mesh(name, z=0.8, dtype='f8'):
+def load_mesh(name, z=0.8, dtype='f8', meshsize=None):
     """Load a painted field, in the requested precision and with the same FFT convention for all."""
-    mesh = RealMeshField.load(get_fn(name, z=z))
+    mesh = RealMeshField.load(get_fn(name, z=z, meshsize=meshsize))
     return RealMeshField(mesh.value.astype(dtype), attrs=mesh.attrs.clone(dtype=dtype, fft_backend=fft_backend))
 
 
 def measure(names, z=0.8, kstep=0.005, los='z', dtype='f8'):
     """Power spectrum of each field, and its cross-spectrum with the AbacusSummit one."""
-    ref = load_mesh('reference', z=z, dtype=dtype)
+    # the reference is painted once, at its own resolution, and low-passed to the analysis one
+    ref = resize_mesh(load_mesh('reference', z=z, dtype=dtype, meshsize=ic_meshsize), meshsize)
     bin = BinMesh2SpectrumPoles(ref.attrs, edges={'step': kstep}, ells=0)
     refk = ref.r2c()
     del ref
@@ -338,8 +349,8 @@ def plot(results, fn=None, z=0.8, dpi=200):
     axes[0].text(0.03, 0.965, r'$P_\mathrm{true} = P_\mathrm{ref} - 1/n$, ' +
                  r'$\langle |\delta - \delta_\mathrm{true}|^2 \rangle = \langle |\delta - \delta_\mathrm{ref}|^2 \rangle - 1/n$',
                  transform=axes[0].transAxes, fontsize=8.5, va='top')
-    fig.suptitle(rf'AbacusSummit ${ic_meshsize:d}^3$ initial conditions, evolved at '
-                 rf'${int(round(ic_meshsize * oversampling)):d}^3$, at $z = {z:.1f}$', fontsize=12)
+    fig.suptitle(rf'AbacusSummit initial conditions at ${meshsize:d}^3$ ({boxsize / meshsize:.1f} Mpc/$h$ cells), '
+                 rf'evolved at ${int(round(meshsize * oversampling)):d}^3$, at $z = {z:.1f}$', fontsize=12)
     fig.tight_layout()
     if fn is not None:
         Path(fn).parent.mkdir(parents=True, exist_ok=True)
@@ -357,11 +368,14 @@ if __name__ == '__main__':
     parser.add_argument('--z', type=float, default=0.8, help='redshift of the comparison')
     parser.add_argument('--names', type=str, nargs='*', default=None, help='subset of simulations to run / measure')
     parser.add_argument('--batch', type=int, nargs=2, default=None, help='range of particle files to paint, for the reference')
+    parser.add_argument('--meshsize', type=int, default=None, help='resolution the comparison is made at')
     parser.add_argument('--oversampling', type=float, default=None, help='evolution grid, in units of the initial one')
     parser.add_argument('--nsteps', type=int, default=None, help='number of BullFrog steps')
     parser.add_argument('--dtype', type=str, default='f8')
     parser.add_argument('--output', type=str, default=None, help='output figure')
     args = parser.parse_args()
+    if args.meshsize is not None:
+        meshsize = args.meshsize
     if args.oversampling is not None:
         oversampling = args.oversampling
     if args.nsteps is not None:

@@ -8,7 +8,7 @@ from jax import numpy as jnp
 
 from jaxpower import MeshAttrs, BinMesh2SpectrumPoles, compute_mesh2_spectrum, compute_mesh2_spectrum_mean, generate_gaussian_mesh
 
-from jaxsim import Background, lpt, nbody, generate_grid_positions, paint, alpha_bullfrog, alpha_fastpm
+from jaxsim import Background, SimAttrs, lpt, nbody, generate_grid_positions, paint, alpha_bullfrog, alpha_fastpm
 
 def make_cosmology(Omega_m=0.31, h=0.6736, **kwargs):
     """A cosmoprimo cosmology with the requested matter density, on a jax-native engine."""
@@ -73,7 +73,10 @@ def test_bullfrog_is_2lpt():
     for eps in epsilons:
         ref1 = lpt(eps * mesh, positions, background=background, a=1., order=1, **kwargs)[0]
         ref2 = lpt(eps * mesh, positions, background=background, a=1., order=2, **kwargs)[0]
-        sim = nbody(eps * mesh, positions, background=background, a=1., a_init=0., nsteps=1, solver='bullfrog', lpt_resampler=kwargs['resampler'], **kwargs)[0]
+        # the initial conditions read with the force's own resampler, hence built here
+        state = lpt(eps * mesh, positions, background=background, a=0., order=2, **kwargs)
+        sim = nbody(state, background=background, a=1., a_init=0., nsteps=1, solver='bullfrog',
+                    mattrs=mattrs, **kwargs)[0]
         # Difference to 2LPT, relative to the second order displacement itself
         errors.append(np.std(sim - ref2) / np.std(ref2 - ref1))
         print('eps = {:.3f}: |bullfrog - 2LPT| / |2LPT - 1LPT| = {:.2e}'.format(eps, errors[-1]))
@@ -81,7 +84,9 @@ def test_bullfrog_is_2lpt():
     assert np.all(errors < 0.1)
     assert np.all(np.diff(errors) < 0.)
     # A single BullFrog step is much closer to 2LPT than 1LPT is
-    sim = nbody(mesh, positions, background=background, a=1., a_init=0., nsteps=1, solver='bullfrog', lpt_resampler=kwargs['resampler'], **kwargs)[0]
+    state = lpt(mesh, positions, background=background, a=0., order=2, **kwargs)
+    sim = nbody(state, background=background, a=1., a_init=0., nsteps=1, solver='bullfrog',
+                mattrs=mattrs, **kwargs)[0]
     ref1 = lpt(mesh, positions, background=background, a=1., order=1, **kwargs)[0]
     ref2 = lpt(mesh, positions, background=background, a=1., order=2, **kwargs)[0]
     assert np.std(sim - ref2) < 0.1 * np.std(sim - ref1)
@@ -100,6 +105,9 @@ def test_snapshots():
     # A single output is returned as such
     ref = nbody(mesh, background=background, a=1., nsteps=2, solver='bullfrog')[0]
     assert np.allclose(nbody(mesh, background=background, a=[1.], nsteps=2, solver='bullfrog')[0][0], ref)
+    # the Python loop donates the state, which must not eat the snapshots taken along the way
+    for p1, p2 in zip(nbody(mesh, background=background, a=a, nsteps=6, solver='bullfrog', scan=False), particles):
+        assert np.allclose(p1[0], p2[0], atol=1e-4)
     # Splitting the same number of steps at intermediate snapshots changes the steps, hence the result, but only slightly
     ref = nbody(mesh, background=background, a=1., nsteps=6, solver='bullfrog')[0]
     print('rms difference to a single 6-step run: {:.3f} Mpc/h, for a {:.3f} Mpc/h displacement'.format(
@@ -110,11 +118,57 @@ def test_snapshots():
 def test_fastpm():
     """FastPM runs, starting from a non-zero scale factor."""
     mattrs, mesh, background = get_setup(meshsize=32)
-    positions = nbody(mesh, background=background, a=1., a_init=0.05, nsteps=5, solver='fastpm', lpt_order=2)[0]
+    positions = nbody(mesh, background=background, a=1., a_init=0.05, nsteps=5, solver='fastpm')[0]
     assert np.all(np.isfinite(positions))
-    ref = nbody(mesh, background=background, a=1., a_init=0.05, nsteps=5, solver='bullfrog', lpt_order=2)[0]
+    ref = nbody(mesh, background=background, a=1., a_init=0.05, nsteps=5, solver='bullfrog')[0]
     print('fastpm vs bullfrog: rms displacement difference {:.3f} Mpc/h'.format(np.std(positions - ref)))
     assert np.std(positions - ref) < 5.
+
+
+def test_simattrs():
+    """A scheme passed in is the scheme that runs, and the particle mesh's defaults fill in for none."""
+    from jaxsim.nbody import _pm_defaults
+    mattrs, mesh, background = get_setup(meshsize=32)
+    run = lambda **kwargs: nbody(mesh, background=background, a=1., nsteps=2, solver='bullfrog', **kwargs)[0]
+    # no scheme at all: the particle mesh's own defaults, which are not SimAttrs' bare ones
+    assert _pm_defaults['resampler'] != SimAttrs().resampler
+    assert np.allclose(run(), run(**_pm_defaults))
+    # a scheme that is passed in wins --- it used to be silently overwritten by the signature
+    simattrs = SimAttrs(resampler='pcs', compensate=True)
+    assert np.allclose(run(simattrs=simattrs), run(resampler='pcs', compensate=True))
+    assert not np.allclose(run(simattrs=simattrs), run())
+    # and an explicit keyword still overrides the scheme it is passed alongside
+    assert np.allclose(run(simattrs=simattrs, resampler='tsc'), run(resampler='tsc', compensate=True))
+
+
+def test_displaced_input():
+    """The initial conditions may be handed in already displaced, instead of built from the mesh."""
+    from jaxsim.nbody import _pm_defaults
+    mattrs, mesh, background = get_setup(meshsize=32)
+    a_init, kwargs = 0.05, dict(background=background, a=1., nsteps=3, solver='fastpm')
+    ref = nbody(mesh, a_init=a_init, **kwargs)[0]
+    # the very initial conditions nbody would have built, built by the caller instead --- with the
+    # scheme it would have used for each stage, the particle mesh's, and cic to read the displacement
+    simattrs = SimAttrs(mattrs=mattrs, **_pm_defaults)
+    state = lpt(mesh, background=background, a=a_init, order=2, simattrs=simattrs.clone(resampler='cic'))
+    positions = nbody(state, a_init=a_init, simattrs=simattrs, **kwargs)[0]
+    print('displaced input vs internal LPT: rms {:.2e} Mpc/h'.format(float(np.std(positions - ref))))
+    assert np.allclose(positions, ref, atol=1e-4)
+
+
+def test_early_start():
+    """FastPM from before the first node of the growth grid, a = exp(-6): finite, and no jump across it."""
+    mattrs, mesh, background = get_setup(meshsize=32)
+    run = lambda a_init: nbody(mesh, background=background, a=1., a_init=a_init, nsteps=5, solver='fastpm')[0]
+    amin = float(1. / (1. + background._growth_tables()[0][0]))
+    ref = run(amin)
+    for a_init in [1e-3, 2e-3]:
+        positions = run(a_init)
+        assert np.all(np.isfinite(positions))
+        # starting earlier moves the answer, but only by the little the extra steps of growth carry
+        diff = np.std(positions - ref)
+        print('fastpm from a_init = {:.0e} vs from the first node: rms {:.3f} Mpc/h'.format(a_init, diff))
+        assert diff < 1.
 
 
 def test_jax():
@@ -195,6 +249,9 @@ if __name__ == '__main__':
     test_bullfrog_is_2lpt()
     test_snapshots()
     test_fastpm()
+    test_simattrs()
+    test_displaced_input()
+    test_early_start()
     test_jax()
     test_spectrum(plot=True)
     print('nbody tests passed')
