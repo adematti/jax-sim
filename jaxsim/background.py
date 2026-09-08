@@ -98,8 +98,9 @@ class Background(DefaultBackground):
 
         Returns
         -------
-        z, D, f : the redshifts of the grid (increasing), and the growth factors and rates, one
-            array per entry of :data:`ORDERS`, normalized such that :math:`D_{1}(z = 0) = 1`.
+        z, D, f : the redshifts of the grid (decreasing, i.e. in order of increasing scale factor),
+            and the growth factors and rates, one array per entry of :data:`ORDERS`, normalized
+            such that :math:`D_{1}(z = 0) = 1`.
         """
         from cosmoprimo.jax import odeint
         mass = self.mass if mass is None else mass
@@ -164,8 +165,11 @@ class Background(DefaultBackground):
         def fn(z):
             if order == 1:
                 # DefaultBackground's ODE, not an engine's fitting formula: the higher orders are
-                # sourced by this D1, and must be consistent with it
-                return DefaultBackground.growth_factor(self, z, mass=self.mass if mass is None else mass, znorm=znorm)
+                # sourced by this D1, and must be consistent with it. Its grid stops where ours does,
+                # and its cubic interpolator returns nan beyond it, so continue it by hand.
+                zclip = _clip_to_table(z, self._growth_tables(mass=mass)[0])
+                growth = DefaultBackground.growth_factor(self, zclip, mass=self.mass if mass is None else mass, znorm=znorm)
+                return growth * _x(z) / _x(zclip)
             zc, D, _ = self._growth_tables(mass=mass)
             return _interp_scaled(z, zc, D[_order_index(order)], ORDER_POWERS[_order_index(order)])
 
@@ -174,7 +178,8 @@ class Background(DefaultBackground):
     def growth_rate(self, z, order=1, mass=None):
         r"""Growth rate :math:`f_{n}(z) = d \ln D_{n} / d \ln a`."""
         if order == 1:
-            return DefaultBackground.growth_rate(self, z, mass=self.mass if mass is None else mass)
+            zclip = _clip_to_table(z, self._growth_tables(mass=mass)[0])  # f_1 = 1 beyond the grid, where D_1 goes as a
+            return DefaultBackground.growth_rate(self, zclip, mass=self.mass if mass is None else mass)
         zc, _, f = self._growth_tables(mass=mass)
         return jnp.interp(_x(z), _x(zc), f[_order_index(order)])
 
@@ -241,6 +246,26 @@ def _at_infinite_redshift(z, fun, limit):
     z = jnp.asarray(z)
     infinite = jnp.isinf(z)
     return jnp.where(infinite, limit, fun(jnp.where(infinite, 0., z)))
+
+
+def _clip_to_table(z, zc):
+    r"""
+    Clip a redshift to the first node of the growth grid, :math:`a = e^{-6}` (:math:`z = 402`).
+
+    The grid starts deep enough in matter domination that the Einstein-de Sitter initial condition
+    :math:`D_{n} = c_{n} a^{n}` holds there, and stops there for good reason: earlier, radiation is
+    no longer negligible and that initial condition would itself be wrong. So rather than integrating
+    further back, every growth factor is continued below the first node by the very power law it was
+    started with --- which is what :func:`_interp_scaled` already does for the higher orders, by
+    clamping. The first order comes from :mod:`cosmoprimo` instead, whose interpolator returns ``nan``
+    outside its range: it is clipped here, and rescaled by :math:`a / a_\mathrm{min}` on the way out.
+
+    Without this, a particle mesh run started at, say, ``a_init = 1e-3`` --- which ``fastpm`` invites,
+    needing a non-zero starting time --- would get a ``nan`` first order growth factor while the
+    higher orders stayed finite, hence a ``nan`` simulation and no error to say why.
+    """
+    # the tables run in order of increasing scale factor, so their first entry is the highest redshift
+    return jnp.minimum(jnp.asarray(z), zc[0])
 
 
 def _x(z):

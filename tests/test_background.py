@@ -105,6 +105,26 @@ def test_distance():
     assert np.all(diff < 0.05)
 
 
+def test_early_start():
+    """Below the first node of the grid, a = exp(-6), every order continues as its power law."""
+    background = Background(make_cosmology(), mass='m')
+    amin = float(1. / (1. + background._growth_tables()[0][0]))
+    print('growth grid starts at a = {:.6f} (z = {:.1f})'.format(amin, 1. / amin - 1.))
+    a = np.array([1e-3, 2e-3, amin])
+    z = 1. / a - 1.
+    D1 = np.asarray(background.growth_factor(z))
+    assert np.all(np.isfinite(D1)) and np.all(D1 > 0.)
+    # D_1 goes as a, so the ratio is the one held at the first node --- and D_n / D_1^n with it
+    assert np.allclose(D1 / a, D1[-1] / amin, rtol=1e-10)
+    assert np.allclose(np.asarray(background.growth_rate(z)), background.growth_rate(1. / amin - 1.), rtol=1e-10)
+    for order, power, eds in zip(ORDERS, ORDER_POWERS, ORDER_EDS):
+        Dn = np.asarray(background.growth_factor(z, order=order))
+        assert np.all(np.isfinite(Dn))
+        assert np.allclose(Dn / D1**power, eds, rtol=3e-3)
+    # and the inverse follows, so that a solver started there knows where it is
+    assert np.allclose(np.asarray(background.redshift_at_growth(D1)), z, rtol=1e-6)
+
+
 def test_jit():
     """Growth factors are jit-able and differentiable w.r.t. cosmological parameters."""
 
@@ -127,5 +147,6 @@ if __name__ == '__main__':
     test_ode()
     test_roundtrip()
     test_distance()
+    test_early_start()
     test_jit()
     print('background tests passed')
