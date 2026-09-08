@@ -165,6 +165,40 @@ def gaussian(radius: float=0., cellsize: float=1.):
     return fn
 
 
+def transfer(k, values, cellsize: float=1.):
+    r"""
+    Return a kernel multiplying by a tabulated function of :math:`|k|`, linearly interpolated.
+
+    This is how a calibrated correction is applied to a field --- most usefully :math:`C(k)`, the
+    amplitude a particle mesh loses at finite force resolution. A coarse run keeps the *phases* of a
+    converged one (the cross-correlation stays above 0.98 well past :math:`k = 0.5` at the
+    resolutions of interest) and only loses power, so one function of :math:`|k|` puts the amplitude
+    back, and what remains is the part that is genuinely uncorrelated.
+
+    Beyond the tabulated range the end values are held, not extrapolated: a transfer function
+    measured only where the reference is trustworthy should not be continued into the region where
+    it is not.
+
+    Parameters
+    ----------
+    k : array
+        Wavenumbers at which ``values`` is tabulated, increasing.
+    values : array
+        The function to multiply by.
+    cellsize : float, array, default=1.
+        Cell size, since the kernel receives its coordinates in circular units.
+    """
+    k, values = jnp.asarray(k), jnp.asarray(values)
+
+    def fn(value, kvec):
+        cell = _fill(cellsize, len(kvec))
+        knorm = jnp.sqrt(sum((w / cell[axis])**2 for axis, w in enumerate(kvec)))
+        return value * jnp.interp(knorm, k, values, left=values[0], right=values[-1])
+
+    fn.kind = 'circular'
+    return fn
+
+
 def tophat(kcut: float=np.inf, cellsize: float=1.):
     r"""
     Return the sharp-:math:`k` filter, :math:`1` for :math:`k < k_\mathrm{cut}`, :math:`0` beyond.
