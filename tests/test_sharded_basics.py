@@ -43,7 +43,7 @@ def check_unravel(sharded=True):
     meshsize, boxsize = 32, 1000.
     mattrs = MeshAttrs(meshsize=meshsize, boxsize=boxsize, boxcenter=boxsize / 2., dtype='f8',
                        fft_backend='jaxdecomp' if sharded else 'jax')
-    grid = unravel_grid(generate_grid_positions(mattrs), mattrs)
+    grid = unravel_grid(mattrs, generate_grid_positions(mattrs))
     assert grid.shape == (meshsize,) * 3 + (3,), grid.shape
     # node (i, j, k) must hold the coordinates of that very node
     coords = np.arange(meshsize) * (boxsize / meshsize)

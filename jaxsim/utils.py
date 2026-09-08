@@ -1,5 +1,6 @@
 """Utilities: particle grids, and conversions between the internal and physical velocity units."""
 
+import math
 from functools import partial
 
 import numpy as np
@@ -50,7 +51,7 @@ def _local_unravel(value, shape: tuple, sharding_mesh: jax.sharding.Mesh=None):
                      in_specs=P(names), out_specs=P(*names))(value)
 
 
-def unravel_grid(value, mattrs: MeshAttrs=None, meshsize=None):
+def unravel_grid(mattrs: MeshAttrs, value, meshsize=None):
     r"""
     Take a per-particle array back to the Lagrangian grid its particles were generated on.
 
@@ -61,8 +62,8 @@ def unravel_grid(value, mattrs: MeshAttrs=None, meshsize=None):
     .. code-block:: python
 
         positions, velocities = nbody(mesh, background=background, a=1., nsteps=5)
-        positions = unravel_grid(positions, mattrs)   # (nx, ny, nz, 3)
-        displacement = positions - unravel_grid(generate_grid_positions(mattrs), mattrs)
+        positions = unravel_grid(mattrs, positions)   # (nx, ny, nz, 3)
+        displacement = positions - unravel_grid(mattrs, generate_grid_positions(mattrs))
 
     Only meaningful for particles still in the order :func:`generate_grid_positions` made them, which
     the solvers preserve: they move particles, never reorder them.
@@ -74,28 +75,28 @@ def unravel_grid(value, mattrs: MeshAttrs=None, meshsize=None):
 
     Parameters
     ----------
+    mattrs : MeshAttrs
+        Mesh attributes, providing ``meshsize`` --- first, as in :func:`generate_grid_positions`,
+        whose flattening this undoes. The two are read together, so they read the same way round.
     value : jax.Array
         Per-particle array, of shape ``(nparticles,) + trailing``.
-    mattrs : MeshAttrs, default=None
-        Mesh attributes, providing ``meshsize``. Not needed if ``meshsize`` is given.
     meshsize : int, array, default=None
-        Number of particles per dimension, if not that of ``mattrs``.
+        Number of particles per dimension, if not that of ``mattrs``. A scalar is broadcast to
+        every dimension.
 
     Returns
     -------
     value : jax.Array
     """
-    if meshsize is None:
-        assert mattrs is not None, 'provide the mesh attributes, or the meshsize itself'
-        meshsize = mattrs.meshsize
-    elif mattrs is not None:  # a scalar is broadcast to every dimension, as MeshAttrs does it
-        meshsize = mattrs.clone(meshsize=meshsize).meshsize
+    # a scalar meshsize is broadcast to every dimension, MeshAttrs knowing how many there are
+    meshsize = mattrs.meshsize if meshsize is None else mattrs.clone(meshsize=meshsize).meshsize
     meshsize = tuple(int(size) for size in np.atleast_1d(meshsize))
     value = jnp.asarray(getattr(value, 'value', value))
     shape = meshsize + value.shape[1:]
-    assert np.prod(shape) == value.size, \
-        'cannot lay {:d} particles out on a {} grid --- a scalar meshsize is broadcast only when the ' \
-        'mesh attributes come with it'.format(value.shape[0], 'x'.join(map(str, meshsize)))
+    # `math.prod`, not `np.prod`: the latter multiplies in the dtype it infers, which wraps around
+    # at 2^31 on the sizes this is for --- 1152^3 particles of 3 coordinates is already 4.6e9
+    assert math.prod(shape) == value.size, \
+        'cannot lay {:d} particles out on a {} grid'.format(value.shape[0], 'x'.join(map(str, meshsize)))
     return _local_unravel(value, shape)
 
 
@@ -147,7 +148,7 @@ def paint(positions, attrs: MeshAttrs, weights=None, normalize: bool=False,
     """
     toret = ParticleField(positions, weights, attrs=attrs).paint(resampler=resampler, compensate=compensate, **kwargs)
     if normalize:
-        size = np.prod(positions.shape[:-1])
+        size = math.prod(positions.shape[:-1])  # exact: an int dtype would wrap at 2^31
         toret = toret * jnp.asarray(attrs.meshsize.prod(dtype=float) / size, dtype=attrs.rdtype)
     return toret
 
