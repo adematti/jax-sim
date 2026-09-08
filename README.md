@@ -75,9 +75,18 @@ positions, _ = nbody(mesh, background=background, a=0.5, nsteps=20, simattrs=sim
 positions, _ = lpt(mesh, background=background, a=0.5, order=3, resampler='pcs')  # same thing, inline
 ```
 
-The fields are `mattrs` (the mesh to paint to, when what is passed around is positions), `resampler`,
-`compensate`, `interlacing`, `halo_add`, `gradient_order`, `laplace_order`, `smoothing`, and
-`pyramid` (see below). A misspelled setting raises instead of being silently ignored.
+A scheme passed in is the scheme that runs. `nbody` wants `tsc` and compensation where a bare
+`SimAttrs` wants `cic` and none (see *Accuracy* below), so it fills those in when given no scheme at
+all --- and does not impose them on one it is given.
+
+The fields are `mattrs` (the mesh to paint to --- for `nbody`, the one the forces are solved on,
+which defaults to the grid the particles came from), `resampler`, `compensate`, `interlacing`,
+`halo_add`, `gradient_order`, `laplace_order`, `smoothing`, and `pyramid` (see below). A misspelled
+setting raises instead of being silently ignored.
+
+`nbody` names none of them a second time in its own signature: they reach it as keyword arguments,
+which update the scheme, so `resampler=`, `compensate=` and `mattrs=` are written inline exactly as
+they are written in a `SimAttrs`. A setting named twice is a setting one of the two silently loses.
 
 ## Solvers
 
@@ -93,6 +102,41 @@ Both solvers step uniformly in the growth factor `D1`, with a drift-kick-drift s
 Both reduce to the same continuum equation of motion, `x'' + (3 / 2D) x' = (3 / 2D^2) F`, and both
 reproduce its second order solution `(1 - alpha) / dD1 -> 3 / 2D1` to 6e-5 in an exactly
 Einstein-de Sitter universe (`tests/test_nbody.py::test_alpha`).
+
+`make_step` hands the drift-kick-drift step out on its own, for a loop `nbody` does not cover ---
+a schedule of its own, a diagnostic between steps. Compile the *whole* step, and donate the state:
+XLA then sees every mesh-sized temporary at once and places the buffers itself, which at 512³
+particles on an A100 peaks exactly where separately compiled stages do (19.3 GB), a few per cent
+faster.
+
+```python
+import jax
+from jaxsim import make_step
+
+growths = background.growth_factor(1. / jnp.array([0.1, 0.2, 0.4, 0.7, 1.]) - 1.)
+step = jax.jit(make_step(background, dgrowth, simattrs, solver='bullfrog'), donate_argnums=(0,))
+for growth in growths:
+    state = step(state, growth)[0]  # state = (positions, velocities), from `lpt`
+```
+
+From a linear field, `nbody` builds 2LPT initial conditions read with `cic` --- `cic` because the
+particles are still on the mesh grid, where it reads a mesh *exactly* and anything wider would only
+smooth them, and second order because that is what both solvers are exact at. Those are not
+settings. For anything else, displace the particles yourself and hand `nbody` the state
+`(positions, velocities)` instead of a mesh: the initial conditions become entirely yours, at the
+order and with the scheme you choose. The mesh the forces are solved on then has to come from the
+scheme, being the one thing the particles do not carry:
+
+```python
+state = lpt(mesh, background=background, a=0.05, order=3, simattrs=SimAttrs(resampler='pcs', compensate=True))
+positions, _ = nbody(state, background=background, a=1., a_init=0.05, nsteps=20,
+                     simattrs=SimAttrs(mattrs=mesh.attrs, resampler='pcs', compensate=True))
+```
+
+`fastpm` must be started at `a_init > 0`, where the growth factors are those of the initial
+conditions; `bullfrog` starts at `a_init = 0`, where they vanish. Below `a = exp(-6)` (`z = 402`),
+where the growth ODE is integrated from, every order is continued as its matter domination power
+law `D_n ~ a^n` --- so an early start is fine, and no longer silently `nan`.
 
 ## Lagrangian perturbation theory
 
@@ -158,14 +202,18 @@ single precision, and the gather buffers of a painting are as large again. The k
   `create_sharding_mesh()`. Meshes and particles are split along the first two axes; each device owns
   a slab and the particles that started in it. `halo_add` must cover the distance particles have
   moved out of their slab.
-- `scan=False` in `nbody`: each step runs as separately jitted stages (drift, potential, one update
-  per direction), so mesh buffers are released in between; forward-only, and required by `callback`.
+- `scan=False` in `nbody`: the steps run in a Python loop of jitted calls with the state donated,
+  so the particle arrays are held once rather than twice; forward-only, and required by `callback`.
 - `with_velocity=False` in `lpt` / `alpt`: skips three FFTs and one particle-sized array.
-- `force_meshsize` in `nbody`: solve the force on a coarser (or finer) mesh than the particle grid.
+- `mattrs` in the scheme: solve the force on a coarser (or finer) mesh than the particle grid,
+  `SimAttrs(mattrs=mesh.attrs.clone(meshsize=...))`.
 
-Positions are updated one component at a time, with donated buffers, so the particle array is
-never duplicated. On one 80 GB A100 this runs 2LPT and ALPT with 1152³ particles and BullFrog with
-864³. Third order is the greedy one --- it holds a dozen mesh-sized arrays at once, since its
+Positions are updated one component at a time. The particle-mesh step donates its state, so the
+particle array is never duplicated there; the LPT displacement is deliberately *not* jitted on its
+own, which costs one particle array on a single device (61.6 GB against 58.0 for 2LPT at 768³) and
+saves more than that sharded, where memory actually binds (23.1 GB a device against 26.7 at 768³
+over four). On one 80 GB A100 this runs 2LPT and ALPT with 1152³ particles and BullFrog with
+864³ --- measured before that change, and due a re-check. Third order is the greedy one --- it holds a dozen mesh-sized arrays at once, since its
 sources need both Hessians together --- and at 864³ it needs several devices: four of them run it
 in 12 s.
 
@@ -199,16 +247,70 @@ srun -n 4 python scripts/compare_abacus.py --todo sims measure plot
 At the settings the accuracy study settled on --- 576³ initial field zero-padded to an 864³ particle
 grid, `pcs` with compensation, 20 BullFrog steps:
 
-| | `T = sqrt(P / P_ref)` at k = 0.2 | `r` at k = 0.2 | 864³ on 4 A100 |
+| | `T = sqrt(P / P_ref)` at k = 0.2 / 0.5 / 0.8 | `r` at k = 0.2 / 0.5 / 0.8 | 864³ on 4 A100 |
 |---|---|---|---|
-| 1LPT | 0.932 | 0.9909 | 7.5 s |
-| 2LPT | 0.950 | 0.9989 | 9.3 s |
-| 3LPT | 0.978 | 0.9990 | 11.8 s |
-| BullFrog, 20 steps | 0.998 | 0.9996 | 26.7 s |
+| 1LPT | 0.932 / 0.796 / 0.677 | 0.9913 / 0.9535 / 0.8862 | 7.5 s |
+| 2LPT | 0.951 / 0.831 / 0.696 | 0.9993 / 0.9846 / 0.9277 | 9.3 s |
+| 3LPT | 0.978 / 0.846 / 0.686 | 0.9995 / 0.9798 / 0.8986 | 11.8 s |
+| BullFrog, 20 steps | **0.998 / 0.991 / 0.974** | **1.0000 / 0.9992 / 0.9865** | 26.7 s |
+
+The comparison runs to the mesh Nyquist frequency, `k = 0.905`, not to the `k = 0.2` this table used
+to stop at. Two things only show up out there. BullFrog holds the matter field to **1% in amplitude
+to k = 0.5** and 2.6% at k = 0.8, with `r > 0.986` throughout --- so at these settings the
+displacement is not what limits anything built on top of it. And **3LPT decorrelates faster than
+2LPT beyond k ≈ 0.3**: it wins on amplitude (0.846 against 0.831 at k = 0.5) and loses on phase
+(0.9798 against 0.9846). Third order buys the envelope at the cost of the modes, which is worth
+knowing before reaching for it as a cheap substitute for the particle mesh.
 
 The reference is the 3% particle subsample (10^10 particles, 68 files) painted on a 576³ mesh; that
 step is single-process, its particles being in no particular order. Outputs go to
 `$SCRATCH/jax-sim/scripts/`.
+
+## Validation against FastPM
+
+`scripts/reproduce_fastpm.py` runs [fastpm-python](https://github.com/rainwoodman/fastpm-python) and
+`jaxsim` side by side from *the same* linear field, on the same particle grid, and compares them
+particle by particle. Everything around the solver is matched exactly, which is what makes the
+comparison a statement about the scheme:
+
+- FastPM's growth is matter + Λ with no radiation (`MatterDominated` takes a single `Om0`), so the
+  cosmology is built with `T_cmb = 0` --- the two `D1` then agree to **3e-8**, asserted by the script.
+- FastPM's force is a spectral inverse Laplacian and the fourth order finite-difference gradient
+  `(8 sin w - sin 2w) / 6`, painted and read with cic and compensated nowhere: hence
+  `gradient_order=4`, `laplace_order=None`, `resampler='cic'`, `compensate=False`.
+- FastPM steps in `a`, `jaxsim` in `D1`. Passing FastPM's stages as `a=[...]` with one step each
+  makes both visit the same times.
+
+The 2LPT initial conditions come out **identical** (3e-4 Mpc/h rms at 256³, i.e. 1e-4 of a cell).
+What is left is the scheme: FastPM is kick-drift-kick with the force at the end of the drift,
+`jaxsim` drift-kick-drift with the force at mid-step. Both are second order accurate, so their
+difference is a truncation error, and it goes away as the steps are refined --- 256³ in 1 Gpc/h,
+from a = 0.1:
+
+| steps | rms Δx / rms displacement | `sqrt(P / P_fastpm) - 1`, k < 0.1 | `1 - r`, k < 0.1 |
+|---|---|---|---|
+| 1 | 5.4% | +6.0e-3 | 3.5e-4 |
+| 2 | 3.1% | +2.6e-3 | 1.1e-4 |
+| 5 | 1.2% | +1.1e-3 | 1.5e-5 |
+| 10 | 0.44% | +4.4e-4 | 2.3e-6 |
+| 20 | 0.13% | +1.5e-4 | 2.1e-7 |
+
+The particle-by-particle difference reaches its asymptotic `nsteps^-2` only past ten steps: at one
+or two, a single step spans a = 0.1 to 1 and nothing is asymptotic. At twenty steps the two codes
+agree to a thousandth of a displacement, and their fields to 1.5e-4 in amplitude.
+
+```bash
+srun -n 1 --gpus-per-node=1 python scripts/reproduce_fastpm.py --meshsize 256 --boxsize 1000 --nsteps 1 2 5 10 20
+```
+
+`fastpm-python` is pure python over `pmesh`, `pfft` and `mpsort`, all of which the cosmodesi stack
+ships. It imports `nbodykit` for one `isinstance` check and reads exactly one attribute off the
+cosmology, `Om0`; the script stands in for that rather than pulling in a package that no longer
+builds. Clone it next to this one:
+
+```bash
+git clone https://github.com/rainwoodman/fastpm-python.git
+```
 
 ## Tests
 
