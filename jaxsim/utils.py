@@ -31,6 +31,74 @@ def _local_ravel(value, shape: tuple=-1, sharding_mesh: jax.sharding.Mesh=None):
                      in_specs=P(*sharding_mesh.axis_names), out_specs=P(sharding_mesh.axis_names))(value)
 
 
+@default_sharding_mesh
+def _local_unravel(value, shape: tuple, sharding_mesh: jax.sharding.Mesh=None):
+    """
+    The inverse of :func:`_local_ravel`: give a flat, block-sharded array its grid shape back.
+
+    ``shape`` is the *global* one; each device reshapes to its own share of it, so the specs are
+    :func:`_local_ravel`'s read backwards --- the flat axis carries the blocks of every sharded mesh
+    axis at once, the grid axes carry one each.
+    """
+    value = getattr(value, 'value', value)  # in case it is a mesh
+    names = sharding_mesh.axis_names
+    if not names:
+        return jnp.reshape(value, shape)
+    # the mesh is split along its leading axes, so a device holds that many fewer nodes along each
+    local = tuple(size // sharding_mesh.shape[name] for name, size in zip(names, shape)) + tuple(shape[len(names):])
+    return shard_map(lambda value: jnp.reshape(value, local), mesh=sharding_mesh,
+                     in_specs=P(names), out_specs=P(*names))(value)
+
+
+def unravel_grid(value, mattrs: MeshAttrs=None, meshsize=None):
+    r"""
+    Take a per-particle array back to the Lagrangian grid its particles were generated on.
+
+    ``(nparticles,) + trailing`` becomes ``tuple(meshsize) + trailing``, so that the positions of
+    :func:`~jaxsim.nbody.nbody` --- or their velocities, or any weight carried alongside --- can be
+    indexed by the mesh node each particle started from:
+
+    .. code-block:: python
+
+        positions, velocities = nbody(mesh, background=background, a=1., nsteps=5)
+        positions = unravel_grid(positions, mattrs)   # (nx, ny, nz, 3)
+        displacement = positions - unravel_grid(generate_grid_positions(mattrs), mattrs)
+
+    Only meaningful for particles still in the order :func:`generate_grid_positions` made them, which
+    the solvers preserve: they move particles, never reorder them.
+
+    A plain ``reshape`` is right on one device and wrong on several. The particles are sharded the
+    way the mesh is --- each device holds the block it owns, which under a pencil decomposition is
+    not a contiguous range of the flat index --- so the reshape has to happen *within* each device.
+    That is what this does, leaving every element where it already was.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Per-particle array, of shape ``(nparticles,) + trailing``.
+    mattrs : MeshAttrs, default=None
+        Mesh attributes, providing ``meshsize``. Not needed if ``meshsize`` is given.
+    meshsize : int, array, default=None
+        Number of particles per dimension, if not that of ``mattrs``.
+
+    Returns
+    -------
+    value : jax.Array
+    """
+    if meshsize is None:
+        assert mattrs is not None, 'provide the mesh attributes, or the meshsize itself'
+        meshsize = mattrs.meshsize
+    elif mattrs is not None:  # a scalar is broadcast to every dimension, as MeshAttrs does it
+        meshsize = mattrs.clone(meshsize=meshsize).meshsize
+    meshsize = tuple(int(size) for size in np.atleast_1d(meshsize))
+    value = jnp.asarray(getattr(value, 'value', value))
+    shape = meshsize + value.shape[1:]
+    assert np.prod(shape) == value.size, \
+        'cannot lay {:d} particles out on a {} grid --- a scalar meshsize is broadcast only when the ' \
+        'mesh attributes come with it'.format(value.shape[0], 'x'.join(map(str, meshsize)))
+    return _local_unravel(value, shape)
+
+
 def generate_grid_positions(mattrs: MeshAttrs, meshsize=None):
     """
     Return positions on a regular grid filling the box, of shape ``(meshsize.prod(), ndim)``.

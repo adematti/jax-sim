@@ -20,6 +20,12 @@ many.
 | `jaxsim.kernels` | Fourier-space kernels (gradient, Hessian, Laplace, inverse Laplace, smoothing), spectral or finite-difference (order 2 or 4) |
 | `jaxsim.utils` | particle grids, painting and reading, redshift-space distortions, peculiar velocities |
 
+`unravel_grid` takes a per-particle array back to the Lagrangian grid its particles came from ---
+`(nparticles, 3) -> (nx, ny, nz, 3)` --- so a displacement field can be indexed by the node a
+particle started at. It is not a plain `reshape`: sharded, each device holds the mesh block it owns
+rather than a contiguous range of the flat index, and a naive reshape puts 75% of the nodes in the
+wrong place on a 2x2 decomposition. The reshape happens inside each device instead.
+
 Conventions: the input mesh is the linear density contrast **linearly extrapolated to a = 1**,
 the displacement is `x = q + D1(a) Psi1 + D2(a) Psi2 + ...` with `D2 ~ -3/7 D1^2`, and velocities are
 stored in growth units, `v = dx / dD1` --- the natural time variable of the solvers, in which

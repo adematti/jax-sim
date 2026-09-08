@@ -8,7 +8,7 @@ from jax import numpy as jnp
 
 from jaxpower import MeshAttrs, BinMesh2SpectrumPoles, compute_mesh2_spectrum, compute_mesh2_spectrum_mean, generate_gaussian_mesh
 
-from jaxsim import Background, SimAttrs, lpt, nbody, generate_grid_positions, paint, alpha_bullfrog, alpha_fastpm
+from jaxsim import Background, SimAttrs, lpt, nbody, generate_grid_positions, unravel_grid, paint, alpha_bullfrog, alpha_fastpm
 
 def make_cosmology(Omega_m=0.31, h=0.6736, **kwargs):
     """A cosmoprimo cosmology with the requested matter density, on a jax-native engine."""
@@ -156,6 +156,25 @@ def test_displaced_input():
     assert np.allclose(positions, ref, atol=1e-4)
 
 
+def test_unravel_grid():
+    """Positions out of nbody go back to the grid they started on, indexed by Lagrangian node."""
+    mattrs, mesh, background = get_setup(meshsize=32)
+    meshsize = int(mattrs.meshsize[0])
+    positions = nbody(mesh, background=background, a=1., nsteps=2, solver='bullfrog')[0]
+    grid = unravel_grid(positions, mattrs)
+    assert grid.shape == (meshsize,) * 3 + (3,)
+    assert np.allclose(grid.reshape(-1, 3), positions)  # single device: the plain reshape agrees
+    # the displacement field, which is what the shape is for
+    displacement = grid - unravel_grid(generate_grid_positions(mattrs), mattrs)
+    displacement -= np.round(displacement / mattrs.boxsize) * mattrs.boxsize
+    print('rms displacement from the unravelled grid: {:.3f} Mpc/h'.format(float(np.std(displacement))))
+    assert np.allclose(np.std(displacement), np.std(positions - generate_grid_positions(mattrs)), rtol=1e-6)
+    # trailing shapes are carried through, and a scalar per particle has none
+    assert unravel_grid(positions[..., 0], mattrs).shape == (meshsize,) * 3
+    assert unravel_grid(positions, mattrs, meshsize=meshsize).shape == grid.shape       # scalar, broadcast
+    assert unravel_grid(positions, meshsize=(meshsize,) * 3).shape == grid.shape        # no mesh attributes
+
+
 def test_early_start():
     """FastPM from before the first node of the growth grid, a = exp(-6): finite, and no jump across it."""
     mattrs, mesh, background = get_setup(meshsize=32)
@@ -251,6 +270,7 @@ if __name__ == '__main__':
     test_fastpm()
     test_simattrs()
     test_displaced_input()
+    test_unravel_grid()
     test_early_start()
     test_jax()
     test_spectrum(plot=True)

@@ -8,7 +8,7 @@ from jax import numpy as jnp
 if int(os.getenv('SLURM_NTASKS', '1')) > 1:
     jax.distributed.initialize()
 from jaxpower import MeshAttrs, create_sharding_mesh
-from jaxsim import generate_grid_positions, generate_gaussian_mesh
+from jaxsim import generate_grid_positions, generate_gaussian_mesh, unravel_grid
 from jaxsim.utils import paint, read
 
 def check(sharded=True):
@@ -38,6 +38,22 @@ def check(sharded=True):
     if jax.process_index() == 0:
         print('read at grid: mean {:.4f} std {:.4f} (mesh mean {:.4f} std {:.4f})'.format(*stats), flush=True)
 
+def check_unravel(sharded=True):
+    """`unravel_grid` takes the particles back to the grid, which a plain reshape does not."""
+    meshsize, boxsize = 32, 1000.
+    mattrs = MeshAttrs(meshsize=meshsize, boxsize=boxsize, boxcenter=boxsize / 2., dtype='f8',
+                       fft_backend='jaxdecomp' if sharded else 'jax')
+    grid = unravel_grid(generate_grid_positions(mattrs), mattrs)
+    assert grid.shape == (meshsize,) * 3 + (3,), grid.shape
+    # node (i, j, k) must hold the coordinates of that very node
+    coords = np.arange(meshsize) * (boxsize / meshsize)
+    ref = np.stack(np.meshgrid(coords, coords, coords, indexing='ij'), axis=-1)
+    error = float(jnp.abs(grid - ref).max())  # a collective: every process takes part
+    if jax.process_index() == 0:
+        print('unravel_grid: max |grid - meshgrid| = {:.1e} Mpc/h'.format(error), flush=True)
+    assert error < 1e-9, 'the particles did not land on their own mesh nodes'
+
+
 def check_ic(sharded=True):
     """Initial conditions drawn in Fourier space must be the modes of a *real* field, sharded or not."""
     mattrs = MeshAttrs(meshsize=128, boxsize=1000., dtype='f8', fft_backend='jaxdecomp' if sharded else 'jax')
@@ -55,7 +71,9 @@ def check_ic(sharded=True):
 if int(os.getenv('SLURM_NTASKS', '1')) > 1:
     with create_sharding_mesh() as sharding_mesh:
         check(sharded=True)
+        check_unravel(sharded=True)
         check_ic(sharded=True)
 else:
     check(sharded=False)
+    check_unravel(sharded=False)
     check_ic(sharded=False)

@@ -140,7 +140,7 @@ class SimAttrs(_Attrs):
 from .background import Background
 from .lpt import lpt, alpt, compute_forces, compute_lpt_sources, compute_potential, compute_lpt2_source, compute_lpt_displacements, compute_alpt_sources, compute_sc_delta
 from .nbody import nbody, make_step, alpha_bullfrog, alpha_fastpm
-from .utils import generate_grid_positions, rsd_positions, velocity_to_peculiar, paint, read
+from .utils import generate_grid_positions, unravel_grid, rsd_positions, velocity_to_peculiar, paint, read
 from .pyramid import reduce_mesh, expand_mesh, iter_pyramid_forces
 from .ic import generate_gaussian_mesh
 from .lensing import ConvergenceMap
