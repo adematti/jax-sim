@@ -89,13 +89,24 @@ class SimAttrs(_Attrs):
     Parameters
     ----------
     mattrs : MeshAttrs, default=None
-        Mesh the particles are painted to. Required only when what is passed around is positions
-        rather than a mesh, which already carries its own.
+        Mesh the particles are painted to --- for :func:`~jaxsim.nbody.nbody`, the one the forces
+        are solved on, which may be coarser or finer than the grid the particles came from.
+        Required only when what is passed around is positions rather than a mesh, which already
+        carries its own.
     resampler : str, callable, default='cic'
         Resampler, used both to paint the particles and to read the forces back,
         one of ['ngp', 'cic', 'tsc', 'pcs'].
     compensate : bool, default=False
         Whether to deconvolve the painting *and* reading windows, see :func:`~jaxsim.utils.paint`.
+
+        This and ``resampler`` are what the accuracy of a particle mesh force rests on, hence the
+        defaults :func:`~jaxsim.nbody.nbody` fills in for itself, 'tsc' and ``True``: without
+        compensation the force is damped and the large-scale power drops by several percent, while
+        with 'cic' deconvolution amplifies aliasing instead. 'tsc' or 'pcs' with ``compensate``
+        preserve the linear power to better than a percent, whatever the number of steps.
+        Turn it off when ``mattrs`` is finer than the grid the particles came from: the painted
+        density is then shot noise dominated, which deconvolution amplifies into spurious forces
+        (288^3 particles on a 576^3 force mesh give sigma(delta) = 6.8 instead of 1.1).
     interlacing : int, default=1
         Number of interlaced grids the particles are painted to, 1 meaning none.
     halo_add : int, default=0
