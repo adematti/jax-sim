@@ -11,10 +11,11 @@ authors = [{name = "Arnaud de Mattia"}]
 description = "JAX-powered particle-mesh cosmological simulations"
 version = "0.0.1"
 dependencies = ["jax", "jax-power @ git+https://github.com/adematti/jax-power"]
+optional-dependencies = {tracer = ["flax", "optax", "scipy", "h5py", "asdf", "cosmoprimo"]}
 readme = "README.md"
 requires-python = ">=3.10"
 urls = {Repository = "https://github.com/adematti/jax-sim"}
 classifiers = ["Programming Language :: Python :: 3"]
 
 [tool.setuptools]
-packages = ["jaxsim"]
+packages = ["jaxsim", "jaxsim.tracer", "jaxsim.tracer_pat"]
