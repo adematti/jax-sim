@@ -283,7 +283,10 @@ These options are kept, off by default.
 
 ### Open
 
-- Stage 1: P(k) of the counts ~1% low at k = 0.02 (also in anotherpipe's production).
+- Stage 1: P(k) of the counts ~1% low at k < 0.03 (also in anotherpipe's production): over 40 Stage 1 draws the
+  count auto-power is -1.1 +- 0.2% at k = 0.025, while the count noise (sub-Poisson, including the covariance between
+  neighbouring cells) is reproduced to 1% and a Stage 1 refinement sweep (`OctantCounts.sample(sweeps=...)`) changes
+  nothing: the 15-operator linear bias model, fitted cell by cell, has a large-scale bias ~1% low.
 - P0 1-2% low at k > 0.3 with the defaults (within the scatter of one Abacus box).
 - Close cross-wall pairs still short (43% of the truth below 0.5 Mpc/h after the sweep).
 - The sweep is a heuristic (Gibbs-like resampling with a model trained on true neighbours), not an exact sampler.

@@ -282,10 +282,11 @@ def _residuals(ns, mu, ns_std):
     return res / np.sqrt(np.maximum(mu, 0.1) + 1.), res / (ns_std + 1e-6)
 
 
-def _octant_features_1(ns, dgm, ioctant, ns_std, dgm_mean, dgm_std, mu):
+def _octant_features_1(ns, dgm, ioctant, ns_std, dgm_mean, dgm_std, mu, all_neighbours=False):
     p = parities[ioctant]
     sl = (slice(p[0], ncells, 2), slice(p[1], ncells, 2), slice(p[2], ncells, 2))
-    earlier = set(parities[:ioctant])
+    # with all_neighbours, the 26 neighbours in the order of octant 7's (all earlier): its correction applies
+    earlier = set(parities) if all_neighbours else set(parities[:ioctant])
     offsets = [o for o in itertools.product([-1, 0, 1], repeat=3) if o != (0, 0, 0) and tuple((pp + oo) % 2 for pp, oo in zip(p, o)) in earlier]
     feats = [(dgm[sl] - dgm_mean) / (dgm_std + 1e-6)]
     if offsets:
@@ -306,12 +307,13 @@ def _octant_features_1(ns, dgm, ioctant, ns_std, dgm_mean, dgm_std, mu):
     return np.stack(feats, axis=-1)
 
 
-def octant_features(ns, dgm, ioctant, stats, mu, same_cell=0):
+def octant_features(ns, dgm, ioctant, stats, mu, same_cell=0, all_neighbours=False):
     """
     Features of the odd correction in octant ``ioctant``, ``(72,) * 3 + (F,)``, float32 NumPy, from the counts drawn so far
     ``ns`` and the base means ``mu`` (``(144,) * 3 + (M,)``): per species, the standardized predicted count of the cell, the
     residuals of the neighbouring cells of earlier octants and their shell means and standard deviations; then the residuals
     of the ``same_cell`` earlier species of the same cell. A transcription of anotherpipe's ``gather_octant_nsclose_features``.
+    With ``all_neighbours``, the residuals of all 26 neighbours, as for octant 7 (refinement sweeps).
     """
     p = parities[ioctant]
     sl = (slice(p[0], ncells, 2), slice(p[1], ncells, 2), slice(p[2], ncells, 2))
@@ -319,9 +321,9 @@ def octant_features(ns, dgm, ioctant, stats, mu, same_cell=0):
     single = M == 1 and same_cell == 0
     get = lambda name, m: float(np.reshape(stats[name], -1)[m]) if single else float(np.float32(np.reshape(stats[name], -1)[m]))
     blocks = []
-    if ioctant > 0:
+    if ioctant > 0 or all_neighbours:
         for m in range(M):
-            blocks.append(_octant_features_1(ns[..., m], dgm[..., m], ioctant, get('ns_std', m), get('dgm_mean', m), get('dgm_std', m), mu[..., m]))
+            blocks.append(_octant_features_1(ns[..., m], dgm[..., m], ioctant, get('ns_std', m), get('dgm_mean', m), get('dgm_std', m), mu[..., m], all_neighbours=all_neighbours))
     else:
         blocks.append(np.stack([(dgm[..., m][sl] - get('dgm_mean', m)) / (get('dgm_std', m) + 1e-6) for m in range(M)], axis=-1))
     if same_cell:
@@ -342,11 +344,13 @@ class OctantCounts(object):
     def __init__(self, base, heads):
         self.base, self.heads = base, heads
 
-    def sample(self, x, dgm, seed, maxtotal=None, n_chunks=4):
+    def sample(self, x, dgm, seed, maxtotal=None, n_chunks=4, sweeps=0):
         """
         Draw the counts of a box, ``(144,) * 3 + (M,)`` int32, from its features ``x`` (``(144^3, F)``) and predicted counts
         ``dgm`` (``(144^3, M)``), with the random stream of anotherpipe: ``jax.random.key(seed)`` (5000 + phase in production),
         each octant (and species) drawn in ``n_chunks`` chunks, chunk ``i`` with ``fold_in(key, (ioctant * M + m) * n_chunks + i)``.
+        ``sweeps``: refinement sweeps after the octant-by-octant pass, each octant redrawn with the correction of octant 7
+        (trained conditioned on all 26 neighbours), conditioned on all its drawn neighbours; keys offset by 100000 (sweep + 1).
         """
         M = self.base.nspecies
         boxes = base_logits_boxes(self.base, x, dgm)
@@ -357,22 +361,27 @@ class OctantCounts(object):
         size = max(1, noct // n_chunks)
         ns = np.zeros((ncells,) * 3 + (M,), dtype='i2')
         stats = self.base.stats
-        for ioctant in range(8):
+        passes = [(ioctant, 0) for ioctant in range(8)] + [(ioctant, isweep + 1) for isweep in range(sweeps) for ioctant in range(8)]
+        for ioctant, isweep in passes:
             p = parities[ioctant]
             sl = (slice(p[0], ncells, 2), slice(p[1], ncells, 2), slice(p[2], ncells, 2))
             for m in range(M):
                 base = boxes[m][sl].reshape(noct, -1)
-                head = self.heads[ioctant][m] if ioctant > 0 or m > 0 else None
+                if isweep:
+                    head = self.heads[7][m]
+                else:
+                    head = self.heads[ioctant][m] if ioctant > 0 or m > 0 else None
                 if head is not None:
-                    xx = octant_features(ns, dgm, ioctant, stats, mu, same_cell=m if M > 1 else 0).reshape(noct, -1)
-                    mirror = octant_features(2. * mu - ns.astype('f4'), dgm, ioctant, stats, mu, same_cell=m if M > 1 else 0).reshape(noct, -1)
+                    kw = dict(same_cell=m if M > 1 else 0, all_neighbours=bool(isweep))
+                    xx = octant_features(ns, dgm, ioctant, stats, mu, **kw).reshape(noct, -1)
+                    mirror = octant_features(2. * mu - ns.astype('f4'), dgm, ioctant, stats, mu, **kw).reshape(noct, -1)
                 draws = []
                 for i in range(n_chunks):
                     s = slice(i * size, min(noct, (i + 1) * size))
                     logits = jnp.asarray(base[s])
                     if head is not None:
                         logits = _residual_logits(head, logits, jnp.asarray(xx[s]), jnp.asarray(mirror[s]))
-                    index = (ioctant * M + m) * n_chunks + i if M > 1 else ioctant * n_chunks + i
+                    index = ((ioctant * M + m) * n_chunks + i if M > 1 else ioctant * n_chunks + i) + 100000 * isweep
                     draws.append(np.asarray(jax.random.categorical(jax.random.fold_in(key, index), logits), dtype='i2'))
                 ns[sl + (m,)] = np.concatenate(draws).reshape((ncells // 2,) * 3)
         ns = ns.astype('i4')
