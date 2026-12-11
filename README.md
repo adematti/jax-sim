@@ -13,7 +13,10 @@ many.
 |---|---|
 | `jaxsim.background` | `Background`, a [cosmoprimo](https://github.com/cosmodesi/cosmoprimo) `DefaultBackground` extended with the growth factors of second and third order, integrated on its very grid with its very solver |
 | `jaxsim.lpt` | Lagrangian perturbation theory to first (Zel'dovich), second and third order, augmented LPT (2LPT stitched to spherical collapse), and the mesh force |
-| `jaxsim.nbody` | particle-mesh solvers stepped in growth time: `bullfrog` and `fastpm` |
+| `jaxsim.nbody` | particle-mesh solvers stepped in growth time: `bullfrog` and `fastpm`, optionally P3M |
+| `jaxsim.pp` | short-range particle-particle force of a P3M split, summed on the GPU (CUDA) |
+| `jaxsim.resample` | painting and reading on the GPU (CUDA), the particle-mesh force of `backend='cuda'` |
+| `jaxsim.distributed` | particle-mesh (and P3M) runs over many GPUs and nodes: pencil FFT, Lagrangian decomposition |
 | `jaxsim.pyramid` | multi-scale force: long range on a coarser mesh, short range solved on each device, so that a sharded run needs no global transform |
 | `jaxsim.ic` | Gaussian initial conditions, drawn directly in Fourier space |
 | `jaxsim.lensing` | full-sky convergence maps, accumulated shell by shell as a simulation steps |
@@ -240,6 +243,56 @@ back at their positions. Both operations convolve the field with the resampler w
 Hence the defaults of `nbody`: `resampler='tsc'`, `compensate=True`.
 
 
+## GPU kernels and P3M
+
+`SimAttrs(backend='cuda')` paints and reads with the CUDA kernels of `jaxsim.resample` (one device,
+forward only, spectral or finite-difference gradient): the same force as jaxpower's to round-off, and
+with `scan=False` `nbody` keeps the particles sorted by cell, re-sorted every `sort_every` steps, so
+that painting sums runs of particles in registers before its atomic adds and the force is read and
+kicked into the velocities in place. 576³ particles, 40 steps on one A100: 19.4 s with jaxpower's
+paint / read, 4.9 s here. `low_memory=True` solves one force component at a time (54 bytes a
+particle over a run: 1024³ fits one 80 GB A100).
+
+`SimAttrs(pp=True)` (or `pp=PPAttrs(...)`) turns the run into a P3M one: the mesh keeps the force
+filtered by `exp(-k² r_s²)`, `jaxsim.pp` sums the rest over pairs closer than `4.5 r_s` on a chaining
+mesh. The pair sum is turned on at `a_start = 0.2` only (from `a = 0` it loses 6-8% of the power at
+k = 0.3); it then converges with steps (k = 2: 98% of AbacusSummit at 90 steps, against 70% for PM).
+The default split `r_s = 0.75` cells is half the cost of Gadget's 1.25 for the same clustering.
+
+```python
+from jaxsim import SimAttrs, PPAttrs, nbody
+
+simattrs = SimAttrs(mattrs=mesh.attrs, resampler='tsc', compensate=True, backend='cuda', pp=PPAttrs(a_start=0.4))
+# 10 PM steps to a = 0.4, then 30 P3M steps to z = 0.5
+positions, velocities = nbody(mesh, background=background, a=[0.4, 0.667], nsteps=[10, 30], scan=False, simattrs=simattrs)[-1]
+```
+
+The kernels in `csrc/` form the compiled extension `jaxsim._cuda`, which registers them with JAX
+on import. `pip install .` builds it (scikit-build-core, pybind11) when a CUDA compiler is found,
+and installs jaxsim without it otherwise. For a working copy on `PYTHONPATH`, build it in place,
+on a GPU node:
+
+```bash
+module load cudatoolkit/13.0
+cmake -S . -B build -DCMAKE_CXX_COMPILER=g++ -DPython_EXECUTABLE=$(which python) && cmake --build build
+```
+
+`jaxsim.distributed` runs the particle mesh over `P_x x P_y` GPUs, one process per GPU: particles
+never leave the device they were born on (a halo of `halo` cells absorbs their drift, checked every
+step), halos are exchanged with `ppermute`, and the Hermitian pencil transform is written with
+`all_to_all`. `Layout(levels=2)` solves the long range on a 4x coarser mesh and the short range
+locally (22% off a step across nodes; slower within one node), `Layout(pp=True)` adds the pair sum
+with ghost particles from the neighbouring devices. 2304³ particles on 16 A100 (4 nodes): 1.09 s a
+step with `levels=2`, 1.24 s without. Across nodes NCCL must go through the Slingshot libfabric
+plugin, and XLA's latency hiding scheduler must be on
+(`XLA_FLAGS=--xla_gpu_enable_latency_hiding_scheduler=true`): over TCP sockets a step is 14x slower.
+`scripts/run_distributed.py` runs such a simulation from AbacusSummit initial conditions (its
+docstring gives the Perlmutter commands) and writes the particles in the order of the Lagrangian grid.
+
+What was measured and dropped is kept in the `jax-sim-dev` working copy: shared-memory tiled paints,
+tiled / float4 / Newton's-third-law pair kernels, chunked or bfloat16 transposes, single-level mesh
+refinement, a CUDA tree for the short range, particle splitting (zoom), and the galaxy models.
+
 ## Validation against AbacusSummit
 
 `scripts/compare_abacus.py` runs 1LPT, 2LPT, 3LPT and BullFrog from the very AbacusSummit initial
@@ -328,6 +381,7 @@ python tests/test_lpt3.py         # third order, against a converged particle me
 python tests/test_nbody.py        # the solvers, and that one BullFrog step is 2LPT
 python tests/test_ic.py           # initial conditions drawn directly in Fourier space
 python tests/test_pyramid.py      # the multi-scale force solve
+python -m pytest tests/test_resample.py tests/test_pp.py   # CUDA kernels, P3M (one GPU)
 python scripts/compare_spectra.py --meshsize 256 --boxsize 500 --output spectra.png
 ```
 
@@ -336,6 +390,7 @@ Two of them need several processes:
 ```bash
 srun -n 4 python tests/test_sharded_basics.py
 srun -n 4 python tests/test_pyramid_sharded.py
+srun -n 4 python tests/test_distributed.py    # against the one-device CUDA path
 ```
 
 At NERSC, run them inside an interactive allocation, with the cosmodesi stack sourced and the local

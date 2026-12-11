@@ -18,6 +18,7 @@ the freshly computed force in the kick,
 """
 
 import numbers
+from functools import partial
 import numpy as np
 import jax
 from jax import numpy as jnp
@@ -26,6 +27,8 @@ from jax import numpy as jnp
 from jaxpower import RealMeshField, ComplexMeshField
 
 from . import kernels, utils
+from . import pp as _pp
+from . import resample as _resample
 from . import SimAttrs
 from .lpt import iter_forces, compute_lpt_sources, compute_potential, _displace, _redshift
 from .utils import generate_grid_positions
@@ -89,13 +92,12 @@ def alpha_fastpm(background, growth, dgrowth):
 _alphas = {'bullfrog': alpha_bullfrog, 'fastpm': alpha_fastpm}
 
 
-def make_step(background, dgrowth, simattrs, solver: str='bullfrog'):
+def make_step(background, dgrowth, simattrs, solver: str='bullfrog', presorted: bool=False):
     r"""
-    Return the drift-kick-drift step function ``(state, growth) -> state, None``,
+    Return the drift-kick-drift step function ``(state, growth) -> (state, None)``, ready for :func:`jax.lax.scan`,
     with ``state`` the tuple of positions and (growth-time) velocities.
 
-    The step is returned unjitted, for the caller to compile as a whole --- which is what
-    :func:`nbody` does, donating the state:
+    The step is returned unjitted, for the caller to compile as a whole, as :func:`nbody` does, donating the state:
 
     .. code-block:: python
 
@@ -103,26 +105,27 @@ def make_step(background, dgrowth, simattrs, solver: str='bullfrog'):
         for growth in growths:
             state = step(state, growth)[0]
 
-    One jit around the whole step, rather than one per stage: XLA then sees every mesh-sized
-    temporary at once and places the buffers itself. At 512^3 particles on an A100 the two peak at
-    the very same 19.3 GB, and the whole step is the faster of the two by a few per cent --- so
-    there is nothing to be gained by compiling the stages apart.
-
     Parameters
     ----------
     background : Background
         Background cosmology.
     dgrowth : float
-        Growth factor step :math:`\Delta D_{1}`.
-    attrs : MeshAttrs
-        Mesh attributes, defining the mesh on which forces are computed.
+        Growth factor step :math:`\Delta D_{1}`; ``None`` for a step taking it as third argument,
+        ``(state, growth, dgrowth) -> (state, None)``.
+    simattrs : SimAttrs
+        Numerical scheme; its ``mattrs`` is the mesh on which forces are computed and, if ``pp`` is
+        set, the force is P3M: the long range on that mesh, the short range summed over particle pairs.
     solver : str, default='bullfrog'
         Kick coefficient, 'bullfrog' or 'fastpm'.
+    presorted : bool, default=False
+        With ``simattrs.backend = 'cuda'``: particles come sorted by cell (or nearly), not to be sorted again.
 
     Returns
     -------
     step : callable
     """
+    # One jit around the whole step rather than one per stage: XLA then sees every mesh-sized temporary at once.
+    # At 512^3 particles on an A100 both peak at 19.3 GB, and the whole step is a few per cent faster
     alpha_fun = _alphas[solver]
 
     def drift(state, half):
@@ -130,24 +133,55 @@ def make_step(background, dgrowth, simattrs, solver: str='bullfrog'):
         return positions + velocities * half, velocities
 
     def get_potential(positions):
-        return compute_potential(positions, simattrs)
+        potential = compute_potential(positions, simattrs)
+        if simattrs.pp:  # the mesh keeps the long range only, the particles sum the rest
+            potential = potential.apply(_pp.longrange_kernel(_pp.get_scales(simattrs)[0], cellsize=potential.attrs.cellsize))
+        return potential
 
     def get_force(potential, axis):
         return -potential.apply(kernels.gradient(axis, order=simattrs.gradient_order, cellsize=potential.attrs.cellsize)).c2r()
 
+    if simattrs.backend == 'cuda':
+        unsupported = dict(gradient_order=simattrs.gradient_order not in [None, 2, 4], laplace_order=simattrs.laplace_order, smoothing=simattrs.smoothing,
+                           interlacing=simattrs.interlacing != 1, pyramid=simattrs.pyramid)
+        unsupported = [name for name, value in unsupported.items() if value]
+        if unsupported:
+            raise NotImplementedError('backend=\'cuda\' does not support {}'.format(unsupported))
+    elif simattrs.backend != 'jax':
+        raise ValueError('unknown backend {}, choose from [\'jax\', \'cuda\']'.format(simattrs.backend))
+
     def kick(state, alpha, factor):
+        positions, velocities = state
+        if simattrs.backend == 'cuda':  # the whole force at once: particles sorted once, painted and read in that order
+            # 'presorted': the caller keeps the particles sorted by cell (nbody, unscanned); else sorted here
+            kw = dict(resampler=simattrs.resampler, compensate=simattrs.compensate, gradient_order=simattrs.gradient_order)
+            if simattrs.pp:  # P3M: the mesh keeps the long range, the pair sum (CUDA, jaxsim.pp) the rest
+                kw['longrange_rsplit'] = _pp.get_scales(simattrs)[0]
+            if presorted and simattrs.gradient_order is None:  # force read and applied in place: no force array
+                velocities = _resample.compute_forces(positions, simattrs.mattrs, method='presorted', kick=(velocities, alpha, factor),
+                                                      low_memory=simattrs.low_memory, **kw)
+            else:
+                forces = _resample.compute_forces(positions, simattrs.mattrs, method='presorted' if presorted else 'sorted', **kw)
+                velocities = alpha * velocities + factor * forces.astype(velocities.dtype)
+                del forces
+            if simattrs.pp:  # the pair sum sorts by its own chaining cells and returns the forces in the order given
+                velocities = velocities + factor * _pp.compute_pp_forces(positions, simattrs).astype(velocities.dtype)
+            return positions, velocities
         # one direction at a time: the force mesh of the next one is not allocated until this one
         # has been read and released
-        positions, velocities = state
+        shortrange = _pp.compute_pp_forces(positions, simattrs) if simattrs.pp else None
         potential = get_potential(positions)
         for axis in range(len(simattrs.mattrs.meshsize)):
             force = get_force(potential, axis=axis)
-            value = alpha * velocities[..., axis] + factor * utils.read(force, positions, resampler=simattrs.resampler)
+            force = utils.read(force, positions, resampler=simattrs.resampler)
+            if shortrange is not None:
+                force = force + shortrange[..., axis]
+            value = alpha * velocities[..., axis] + factor * force
             velocities = velocities.at[..., axis].set(value)
             del force
         return positions, velocities
 
-    def step(state, growth):
+    def step_dynamic(state, growth, dgrowth):
         alpha = alpha_fun(background, growth, dgrowth)
         factor = (1. - alpha) / (growth + dgrowth / 2.)
         # the background is solved in double precision, the particles are single: the coefficients
@@ -156,8 +190,13 @@ def make_step(background, dgrowth, simattrs, solver: str='bullfrog'):
         half, alpha, factor = jnp.asarray(dgrowth / 2., dtype=dtype), jnp.asarray(alpha, dtype=dtype), jnp.asarray(factor, dtype=dtype)
         state = drift(state, half)
         state = kick(state, alpha, factor)
-        state = drift(state, half)
-        return state, None
+        return drift(state, half), None
+
+    if dgrowth is None:  # the step size an argument: one compilation for all step sizes
+        return step_dynamic
+
+    def step(state, growth):
+        return step_dynamic(state, growth, dgrowth)
 
     return step
 
@@ -182,9 +221,21 @@ def _distribute_steps(nsteps, nsegments):
     return np.maximum(nsteps, 1)
 
 
+@jax.jit
+def _unpermute(value, permutation):
+    """Put the particles back in their original order, ``permutation`` giving the original index of each."""
+    return jnp.zeros_like(value).at[permutation].set(value, unique_indices=True)
+
+
+@partial(jax.jit, donate_argnums=(0,))
+def _take(value, order):
+    """Return ``value[order]``, ``value`` being donated."""
+    return value[order]
+
+
 def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=5,
           solver: str='bullfrog', checkpoint: bool=True, scan: bool=True,
-          callback=None, simattrs=None, **kwargs):
+          callback=None, simattrs=None, sort_every: int=4, **kwargs):
     r"""
     Run a particle-mesh simulation, from LPT initial conditions.
 
@@ -237,6 +288,10 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
         Called after each step, as ``callback(positions, z_start, z_end)``, with the redshifts the
         step ran between. Requires ``scan = False``, since a scanned loop has no room for it. This is
         how :class:`~jaxsim.lensing.ConvergenceMap` fills the light cone as the run proceeds.
+    sort_every : int, default=4
+        With ``backend='cuda'`` and ``scan=False``: the particles are kept sorted by cell, re-sorted every
+        ``sort_every`` steps (painting and reading are fastest on sorted particles; a few steps move them little),
+        and put back in the order of the Lagrangian grid for the outputs and the callback.
     simattrs : SimAttrs, dict, default=None
         Numerical scheme, see :class:`~jaxsim.SimAttrs`; keyword arguments update it, so
         ``resampler='pcs'`` and ``compensate=True`` are written inline as well as in a scheme.
@@ -250,6 +305,12 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
         where a bare :class:`~jaxsim.SimAttrs` wants cic and none (see its ``compensate``): those
         fill in when no scheme is given at all, so that ``nbody(mesh, ...)`` is accurate out of the
         box, and are not imposed on a scheme that is given.
+
+        Its ``pp`` turns the run into a P3M one, see :mod:`~jaxsim.pp`: the mesh then solves only the
+        long-range force, and the short range is summed over particle pairs on the GPU, from the scale
+        factor ``pp.a_start`` on (0.2 by default: not from the start, see :class:`~jaxsim.PPAttrs`).
+        That force converges only with many more steps than the handful a particle mesh needs:
+        put them after ``a_start``, e.g. ``a=[0.2, 1.], nsteps=[5, 80]``.
 
     Returns
     -------
@@ -279,7 +340,8 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
     if displaced:
         state = tuple(mesh)
     else:
-        if positions is None:
+        grid = positions is None
+        if grid:
             positions = generate_grid_positions(mesh.attrs)
         # cic reads a mesh exactly at its nodes, which is where the particles still are, and second
         # order is what the solvers are exact at: anything else is what the displaced input is for
@@ -287,34 +349,87 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
         sources = compute_lpt_sources(mesh, background=background, a=a_init, order=_lpt_order, simattrs=lpt_simattrs)
         if a_init == 0.:  # growth factors vanish: particles sit on their Lagrangian positions
             sources = (None,) + sources[1:]
-        state = _displace(sources, positions, simattrs=lpt_simattrs)
+        if a_init == 0. and grid and simattrs.backend == 'cuda':
+            # On the grid nodes, reading the velocity field is the field itself: -grad nabla^-2 of the velocity source, raveled.
+            # Jitted, each component written into the velocity array in place: eagerly, the three component meshes, their list
+            # and the stacked copy were alive at once, 30 bytes a particle on top of the state, the peak of a whole run
+            @jax.jit
+            def get_grid_velocities(sources):
+                transverse = sources[2] if len(sources) > 2 else (None, None)
+                potential = compute_potential(sources[1], lpt_simattrs)
+                ndim = len(potential.attrs.meshsize)
+                velocities = jnp.zeros((potential.attrs.meshsize.prod(), ndim), dtype=potential.attrs.rdtype)
+                for axis in range(ndim):
+                    value = -potential.apply(kernels.gradient(axis, order=lpt_simattrs.gradient_order, cellsize=potential.attrs.cellsize)).c2r().value
+                    if transverse[1] is not None:
+                        value = value + transverse[1][axis].value
+                    velocities = velocities.at[:, axis].set(value.ravel().astype(velocities.dtype))
+                return velocities
+
+            state = (positions, get_grid_velocities(sources))
+        else:
+            state = _displace(sources, positions, simattrs=lpt_simattrs)
         del positions
 
     growth = background.growth_factor(_redshift(a_init))
     toret = []
+    permutation = None  # with backend='cuda', unscanned: the original index of each slot of the (sorted) state
+    # Compiled steps of the unscanned loop, per scheme and sorting: the step size is an argument, so that the segments do not recompile
+    jitted_steps = {}
+    sort_order = jax.jit(lambda positions: _resample.sort_by_cell(positions, simattrs.mattrs, resampler=simattrs.resampler)[0])
     for isnapshot, (aa, nstep) in enumerate(zip(a, nsteps)):
         growth_stop = background.growth_factor(_redshift(aa))
         dgrowth = (growth_stop - growth) / nstep
-        step = make_step(background, dgrowth, simattrs, solver=solver)
         growths = growth + dgrowth * jnp.arange(nstep)
-        if scan:
-            if checkpoint:
-                step = jax.checkpoint(step)
-            state = jax.lax.scan(step, state, growths)[0]
-        else:
-            # the whole step under one jit, with the state donated: XLA reuses the buffers of the
-            # mesh-sized temporaries within it, and the particle arrays are updated in place
-            jitted_step = jax.jit(step, donate_argnums=(0,))
-            for istep in range(nstep):
-                state = jitted_step(state, growths[istep])[0]
-                if callback is not None:
-                    # the light cone is swept between the two ends of the step, in growth time
-                    stop = growths[istep] + dgrowth
-                    callback(state[0], background.redshift_at_growth(growths[istep]), background.redshift_at_growth(stop))
+        # with a short-range force from `a_start` on, the steps starting earlier are plain PM ones
+        segments = [(simattrs, growths)]
+        if simattrs.pp and simattrs.pp.a_start > 0.:
+            growth_start = background.growth_factor(_redshift(simattrs.pp.a_start))
+            nstep_pm = int(np.sum(np.asarray(growths) < np.asarray(growth_start) * (1. - 1e-9)))
+            segments = [(simattrs.clone(pp=None), growths[:nstep_pm]), (simattrs, growths[nstep_pm:])]
+        for segment_simattrs, segment_growths in segments:
+            if len(segment_growths) == 0:
+                continue
+            if scan:
+                step = make_step(background, dgrowth, segment_simattrs, solver=solver)
+                if checkpoint:
+                    step = jax.checkpoint(step)
+                state = jax.lax.scan(step, state, segment_growths)[0]
+            else:
+                # the whole step under one jit, with the state donated: XLA reuses the buffers of the
+                # mesh-sized temporaries within it, and the particle arrays are updated in place
+                cuda = segment_simattrs.backend == 'cuda'
+                key = (segment_simattrs, cuda)
+                if key not in jitted_steps:
+                    jitted_steps[key] = jax.jit(make_step(background, None, segment_simattrs, solver=solver, presorted=cuda), donate_argnums=(0,))
+                for istep in range(len(segment_growths)):
+                    if cuda and (permutation is None or istep % sort_every == 0):
+                        # The state is kept sorted by cell, re-sorted every few steps: no sort, gather or scatter in between.
+                        # One array at a time, each donated: in one jit both gathered arrays and both originals were alive at once
+                        # with the sort's temporaries, 62 bytes a particle, the peak of a whole run (1152^3 did not fit an A100)
+                        order = sort_order(state[0])
+                        state = tuple(_take(value, order) for value in state)
+                        permutation = order if permutation is None else _take(permutation, order)
+                    state = jitted_steps[key](state, segment_growths[istep], dgrowth)[0]
+                    if callback is not None:
+                        # the light cone is swept between the two ends of the step, in growth time
+                        stop = segment_growths[istep] + dgrowth
+                        callback(_unpermute(state[0], permutation), background.redshift_at_growth(segment_growths[istep]), background.redshift_at_growth(stop))
         growth = growth_stop
         # the steps of the next snapshot would donate --- hence delete --- the state we keep here
         last = isnapshot == len(a) - 1
-        toret.append(tuple(state) if scan or last else tuple(jnp.copy(value) for value in state))
+        if permutation is not None:  # back to the order of the Lagrangian grid
+            if last:  # one array at a time, the permuted one dropped as soon as it is copied: 12 bytes a particle, not 24
+                state, values = list(state), []
+                for index in range(len(state)):
+                    values.append(_unpermute(state[index], permutation))
+                    state[index] = None
+                toret.append(tuple(values))
+                state = permutation = None
+            else:
+                toret.append(tuple(_unpermute(value, permutation) for value in state))
+        else:
+            toret.append(tuple(state) if scan or last else tuple(jnp.copy(value) for value in state))
 
     if scalar:
         return toret[0]

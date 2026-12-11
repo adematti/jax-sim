@@ -18,6 +18,8 @@ the particles that fall in the shell the light cone has swept are added to the m
 be stored, and each particle is used at the time it is actually seen.
 """
 
+from functools import partial
+
 import numpy as np
 import jax
 from jax import numpy as jnp
@@ -98,16 +100,25 @@ class ConvergenceMap(object):
         if chi_near >= self.chi_source:  # the shell is entirely behind the source plane
             return self
         chi_far = min(chi_far, self.chi_source)
-        self.map = _accumulate(self.map, positions, self.nside, jnp.asarray(self.observer, dtype=positions.dtype),
-                               self.boxsize, self.nreplica, chi_near, chi_far,
-                               self._weight_table(), 1. / (self.mean_density * self.pixel_area))
+        # The kernel on a distance grid, interpolated inside the jitted accumulation
+        chi_grid = jnp.linspace(0., self.chi_source, 2048)
+        kernel_grid = jnp.where(chi_grid > 0., self.kernel(jnp.where(chi_grid > 0., chi_grid, 1.)), 0.)
+        norm = 1. / (self.mean_density * self.pixel_area)
+        observer = jnp.asarray(self.observer, dtype=positions.dtype)
+        shifts = np.arange(-self.nreplica, self.nreplica + 1) * self.boxsize
+        # Scatter the shell over the periodic images that can reach it
+        for shift_x in shifts:
+            for shift_y in shifts:
+                for shift_z in shifts:
+                    # The closest this image can come to the observer, to skip the ones that cannot reach the shell
+                    corner = np.abs(np.array([shift_x, shift_y, shift_z])) - self.boxsize / 2.
+                    if np.sqrt(np.sum(np.maximum(corner, 0.)**2)) > chi_far:
+                        continue
+                    offset = jnp.asarray([shift_x, shift_y, shift_z], dtype=positions.dtype)
+                    self.map = _accumulate_image(self.map, positions + offset, self.nside, observer, chi_near, chi_far,
+                                                 chi_grid, kernel_grid, norm)
         self.nadded += 1
         return self
-
-    def _weight_table(self, steps: int=2048):
-        """The kernel on a distance grid, to be interpolated inside the jitted accumulation."""
-        chi = jnp.linspace(0., self.chi_source, steps)
-        return chi, jnp.where(chi > 0., self.kernel(jnp.where(chi > 0., chi, 1.)), 0.)
 
     def value(self):
         """The convergence map, with the mean density removed."""
@@ -122,33 +133,14 @@ class ConvergenceMap(object):
                 self.nside, self.z_source, self.chi_source, self.nadded, kappa.mean(), kappa.std(), empty)
 
 
-def _accumulate(kmap, positions, nside, observer, boxsize, nreplica, chi_near, chi_far, weights, norm):
-    """Scatter one shell of particles into the map, over the periodic images that can reach it."""
-    chi_grid, kernel_grid = weights
-    shifts = np.arange(-nreplica, nreplica + 1) * boxsize
-    for ix in shifts:
-        for iy in shifts:
-            for iz in shifts:
-                offset = jnp.asarray([ix, iy, iz], dtype=positions.dtype)
-                # the closest this image can come to the observer, to skip the ones that cannot reach
-                corner = np.abs(np.array([ix, iy, iz])) - boxsize / 2.
-                if np.sqrt(np.sum(np.maximum(corner, 0.)**2)) > chi_far:
-                    continue
-                kmap = _accumulate_one(kmap, positions + offset, nside, observer, chi_near, chi_far,
-                                       chi_grid, kernel_grid, norm)
-    return kmap
-
-
-@jax.jit
-def _accumulate_one(kmap, positions, nside, observer, chi_near, chi_far, chi_grid, kernel_grid, norm):
-    """One image: pixel index and weight per particle, scattered into the map."""
+# Module level, so that its compilation is reused from one shell to the next
+@partial(jax.jit, static_argnames=('nside',))
+def _accumulate_image(convergence, positions, nside, observer, chi_near, chi_far, chi_grid, kernel_grid, norm):
+    """Add the particles of one periodic image within the shell to the map, at their pixel with their lensing weight."""
     relative = positions - observer
     chi = jnp.sqrt(jnp.sum(relative**2, axis=-1))
     inside = (chi >= chi_near) & (chi < chi_far) & (chi > 0.)
     safe = jnp.where(inside, chi, 1.)
     weight = jnp.where(inside, jnp.interp(safe, chi_grid, kernel_grid) * norm / safe**2, 0.)
     pixel = jhp.vec2pix(nside, relative[..., 0], relative[..., 1], relative[..., 2])
-    return kmap.at[pixel].add(weight.astype(kmap.dtype))
-
-
-_accumulate_one = jax.jit(_accumulate_one.__wrapped__, static_argnames=('nside',))
+    return convergence.at[pixel].add(weight.astype(convergence.dtype))

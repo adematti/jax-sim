@@ -1,14 +1,9 @@
 r"""
-Initial conditions.
-
-The usual way to lay down a Gaussian field of given power spectrum --- white noise in real space,
-transformed, multiplied by :math:`\sqrt{P(k)}` --- costs one forward transform. Drawing the modes
-*directly in Fourier space* costs none, and hands back the field in the very form the LPT sources
-want, which matters when the whole point of the solver is to avoid transforming the fine mesh
-(see :mod:`~jaxsim.pyramid`). The modes are not free of each other though --- the field is real, so
-:math:`\delta_{-k} = \delta_{k}^{*}` --- and :func:`_hermitian_from_real` remaps a mesh of
-independent Gaussians onto exactly the degrees of freedom they make.
+Gaussian initial conditions, drawn directly in Fourier space, one real Gaussian per degree of freedom of the real field,
+following ``rg2cgh`` of `montecosmo <https://github.com/hsimonfroy/montecosmo>`_ (H. Simon-Onfroy).
 """
+
+# Drawing the modes in Fourier space costs no transform, and hands the field over in the form the LPT sources want.
 
 import jax
 from jax import random
@@ -18,79 +13,41 @@ from jax.sharding import PartitionSpec as P
 from jaxpower import MeshAttrs, ComplexMeshField, create_sharded_random
 
 
-def _mirror(value, axes=None):
-    """Return ``value`` at :math:`-k`: on an ``fftfreq``-ordered axis, index i maps to (n - i) % n."""
-    if axes is None:
-        axes = tuple(range(value.ndim))
-    for axis in axes:
-        value = jnp.roll(jnp.flip(value, axis=axis), 1, axis=axis)
-    return value
-
-
-def _pair_masks(shape):
-    r"""
-    Sort the cells of a mesh into the two families hermitian symmetry makes of them.
-
-    :math:`q` and :math:`-q` are one degree of freedom, not two, so of each pair one cell is picked as
-    the representative --- by the sign, along the first axis that distinguishes them --- and the other
-    is its conjugate. Cells with :math:`q = -q` (every coordinate 0 or Nyquist) are their own pair, and
-    carry a real degree of freedom alone.
-
-    The masks are returned as broadcast expressions of one-dimensional index arrays, never assembled:
-    fused into the selection they index, they cost nothing, whereas a mesh-sized array of them would
-    cost as much as the field.
-
-    Returns
-    -------
-    selected, own : bool arrays, the representatives, and the self-conjugate cells.
-    """
-    selected, undecided = False, True
-    for axis, size in enumerate(shape):
-        index = jnp.arange(size).reshape((size,) + (1,) * (len(shape) - axis - 1))
-        own = (2 * index) % size == 0  # i is its own mirror: i = 0, or i = size / 2
-        selected = selected | (undecided & (~own) & (2 * index < size))
-        undecided = undecided & own
-    return selected, undecided
-
-
 @jax.jit
 def _pack_hermitian(value):
     r"""
-    Remap a real Gaussian mesh onto complex modes obeying :math:`\delta_{-k} = \delta_{k}^{*}`.
+    Remap a real Gaussian mesh onto complex modes of the same shape obeying :math:`\delta_{-k} = \delta_{k}^{*}`.
 
-    One real Gaussian per cell in, one hermitian mode mesh of the same shape out: of each
-    :math:`(q, -q)` pair, the representative takes its real part from :math:`q` and its imaginary part
+    Of each :math:`(q, -q)` pair, the representative takes its real part from :math:`q` and its imaginary part
     from :math:`-q`, and the other cell is the conjugate; the self-conjugate cells are real, and take
     :math:`\sqrt{2}` times their entry, which is the variance those modes must have.
     """
-    selected, own = _pair_masks(value.shape)
-    mirrored = _mirror(value)
+    # The representative of each pair is picked by the sign, along the first axis that distinguishes q from -q;
+    # cells with q = -q (every coordinate 0 or Nyquist) are self-conjugate. The masks stay broadcast expressions
+    # of one-dimensional index arrays, fused into the selection, never mesh-sized arrays
+    selected, self_conjugate = False, True
+    for axis, size in enumerate(value.shape):
+        index = jnp.arange(size).reshape((size,) + (1,) * (value.ndim - axis - 1))
+        own_mirror = (2 * index) % size == 0  # i is its own mirror: i = 0, or i = size / 2
+        selected = selected | (self_conjugate & (~own_mirror) & (2 * index < size))
+        self_conjugate = self_conjugate & own_mirror
+    # The value at -k: on an fftfreq-ordered axis, index i maps to (n - i) % n
+    mirrored = value
+    for axis in range(value.ndim):
+        mirrored = jnp.roll(jnp.flip(mirrored, axis=axis), 1, axis=axis)
     pair = jnp.where(selected, value + 1j * mirrored, mirrored - 1j * value)
-    return jnp.where(own, jnp.sqrt(2.).astype(value.dtype) * value, pair)
+    return jnp.where(self_conjugate, jnp.sqrt(2.).astype(value.dtype) * value, pair)
 
 
 @jax.jit
 def _hermitian_from_real(value):
     r"""
-    Remap a real Gaussian mesh onto the *half* complex mesh it has exactly the modes for.
+    Remap a real Gaussian mesh of :math:`N` cells onto the *half* complex mesh, which has exactly :math:`N` degrees of freedom.
 
-    A real field of :math:`N` cells has :math:`N` degrees of freedom, and so does its half-complex
-    transform: the :math:`N (n / 2 + 1)` complex cells are not free, the first and Nyquist planes of
-    the last axis being their own mirror. Rather than drawing :math:`2 \times` that many numbers and
-    projecting onto the hermitian subspace --- which throws away what it just drew --- this *permutes*
-    a mesh of :math:`N` real Gaussians into the modes, one number per degree of freedom:
-
-    - a plane :math:`k` that is not its own mirror is free, and takes its real part from the slab
-      :math:`k` of the input and its imaginary part from the slab :math:`-k`, neither of which is used
-      anywhere else;
-    - the two planes that are their own mirror take the one slab each has left, hermitian within
-      themselves, see :func:`_pack_hermitian`.
-
-    The result is therefore distributed exactly as the real transform of a white noise field, but is
-    also a *bijection* of it --- a permutation and a reweighting, no arithmetic on the modes --- so the
-    field stays parameterized by as many independent Gaussians as it has degrees of freedom. This
-    follows ``rg2cgh`` of `montecosmo <https://github.com/hsimonfroy/montecosmo>`_ (H. Simon-Onfroy),
-    written here for a mesh of any dimension and any (odd included) size.
+    A plane :math:`k` of the last axis that is not its own mirror takes its real part from the slab :math:`k` of the input
+    and its imaginary part from the slab :math:`-k`; the first and Nyquist planes, their own mirrors, take the slab each
+    has left, hermitian within themselves (:func:`_pack_hermitian`). The result is distributed as the real transform of
+    white noise, and is a bijection of the input (a permutation and a reweighting), for any dimension and size.
     """
     size = value.shape[-1]
     nyquist = size // 2
@@ -163,7 +120,7 @@ def generate_gaussian_mesh(mattrs: MeshAttrs, power=lambda kvec: 1., seed: int=4
         # the zero mode is the mean density, not a fluctuation: it is zero whatever the power
         # spectrum says there --- and a P(k = 0) that is infinite, or the nan a log-log interpolator
         # returns, would otherwise take the whole field with it
-        return jnp.where(sum(kk**2 for kk in kvec) == 0., 0., value * norm)
+        return jnp.where(sum(kaxis**2 for kaxis in kvec) == 0., 0., value * norm)
 
     mesh = mesh.apply(kernel, kind='wavenumber')
     if kind == 'real':

@@ -17,37 +17,64 @@ def _fill(value, ndim):
     return value
 
 
-def _select_axis(kvec, axis):
-    """
-    The coordinate along ``axis``, which may be a *traced* index.
+def _multiply(value, kernel):
+    """Return ``value * kernel`` in the precision of ``value``."""
+    # The cell size usually comes from jaxpower.MeshAttrs.cellsize, a float64 array with x64 enabled: a plain product
+    # would promote a single-precision mesh to double, and every transform downstream would run in complex128
+    kernel = jnp.asarray(kernel)
+    real = jnp.real(jnp.zeros((), dtype=value.dtype)).dtype
+    if jnp.iscomplexobj(kernel):
+        return value * kernel.astype(jnp.promote_types(real, jnp.complex64))
+    return value * kernel.astype(real)
 
-    Python indexing of the coordinate list is out of reach inside a :func:`jax.lax.scan` over the
-    axes; masking each one instead keeps the sparse coordinates sparse, and XLA folds the sum into
-    whatever kernel it feeds --- no mesh-sized array of coordinates is ever laid out.
-    """
+
+def _select_axis(kvec, axis):
+    """Return the coordinate along ``axis``, which may be a *traced* index (in a :func:`jax.lax.scan` over the axes)."""
     if not isinstance(axis, (int, np.integer)):
-        return sum(jnp.where(axis == iaxis, 1., 0.) * w for iaxis, w in enumerate(kvec))
+        # Masking each coordinate keeps them sparse: XLA folds the sum into the kernel it feeds
+        return sum(jnp.where(axis == iaxis, 1., 0.) * kaxis for iaxis, kaxis in enumerate(kvec))
     return kvec[axis]
 
 
-def _gradient_eigenvalue(w, order: int | None=None, cellsize: float=1., zero_nyquist: bool=True):
-    r"""Eigenvalue of the gradient operator along one axis, :math:`\simeq i k`; ``w`` is in circular units."""
+def _derivative_wavenumber(kaxis, order: int | None=None):
+    """Return the effective wavenumber of the derivative along one axis, in circular units: ``kaxis`` itself, or its finite-difference version."""
     if order is None:
-        ki = jnp.where(jnp.abs(jnp.abs(w) - np.pi) < 1e-9, 0., w) if zero_nyquist else w
-    elif order == 2:
-        ki = jnp.sin(w)
-    elif order == 4:
-        ki = (8. * jnp.sin(w) - jnp.sin(2. * w)) / 6.
-    else:
-        raise ValueError('only orders None (spectral), 2 and 4 are supported, got {}'.format(order))
-    return 1j * ki / cellsize
+        return kaxis
+    if order == 2:
+        return jnp.sin(kaxis)
+    if order == 4:
+        return (8. * jnp.sin(kaxis) - jnp.sin(2. * kaxis)) / 6.
+    raise ValueError('only orders None (spectral), 2 and 4 are supported, got {}'.format(order))
+
+
+def _gradient_eigenvalue(kaxis, order: int | None=None, cellsize: float=1., zero_nyquist: bool=True):
+    r"""Return the eigenvalue of the gradient operator along one axis, :math:`\simeq i k`; ``kaxis`` is in circular units."""
+    if order is None and zero_nyquist:
+        kaxis = jnp.where(jnp.abs(jnp.abs(kaxis) - np.pi) < 1e-9, 0., kaxis)
+    return 1j * _derivative_wavenumber(kaxis, order=order) / cellsize
+
+
+def _laplace_eigenvalue(kvec, order: int | None=None, cellsize: float=1.):
+    r"""Return the eigenvalue of the Laplace operator, :math:`\simeq -k^{2}`."""
+    cellsizes = _fill(cellsize, len(kvec))
+    eigenvalue = 0.
+    for axis, kaxis in enumerate(kvec):
+        if order is None:
+            eigenvalue = eigenvalue - (kaxis / cellsizes[axis])**2
+        elif order == 2:
+            eigenvalue = eigenvalue + 2. * (jnp.cos(kaxis) - 1.) / cellsizes[axis]**2
+        elif order == 4:
+            eigenvalue = eigenvalue - (jnp.cos(2. * kaxis) - 16. * jnp.cos(kaxis) + 15.) / (6. * cellsizes[axis]**2)
+        else:
+            raise ValueError('only orders None (spectral), 2 and 4 are supported, got {}'.format(order))
+    return eigenvalue
 
 
 def _laplace_eigenvalue_inverse(kvec, order: int | None=None, cellsize: float=1.):
-    r"""Inverse of the Laplace eigenvalue, :math:`\simeq -1 / k^{2}`, zero at :math:`k = 0`."""
-    kk = _laplace_eigenvalue(kvec, order=order, cellsize=cellsize)
-    mask = kk == 0.
-    return jnp.where(mask, 0., 1. / jnp.where(mask, 1., kk))
+    r"""Return the inverse of the Laplace eigenvalue, :math:`\simeq -1 / k^{2}`, zero at :math:`k = 0`."""
+    eigenvalue = _laplace_eigenvalue(kvec, order=order, cellsize=cellsize)
+    zero = eigenvalue == 0.
+    return jnp.where(zero, 0., 1. / jnp.where(zero, 1., eigenvalue))
 
 
 def gradient(axis: int, order: int | None=None, cellsize: float=1., zero_nyquist: bool=True):
@@ -57,8 +84,8 @@ def gradient(axis: int, order: int | None=None, cellsize: float=1., zero_nyquist
     Parameters
     ----------
     axis : int, jax.Array
-        Axis along which to take the gradient. May be a traced index, so that a loop over the axes
-        can be a :func:`jax.lax.scan`, see :func:`_select_axis`.
+        Axis along which to take the gradient. It may be a traced index, so that a loop over the axes
+        can be a :func:`jax.lax.scan`.
     order : int, default=None
         If ``None``, spectral (exact) derivative, :math:`i k`.
         If 2 (4), second (fourth) order central finite differences.
@@ -76,8 +103,8 @@ def gradient(axis: int, order: int | None=None, cellsize: float=1., zero_nyquist
         Kernel to be applied to a mesh: ``mesh.apply(fn)``.
     """
     def fn(value, kvec):
-        cell = jnp.asarray(_fill(cellsize, len(kvec)))[axis]
-        return value * _gradient_eigenvalue(_select_axis(kvec, axis), order=order, cellsize=cell, zero_nyquist=zero_nyquist)
+        cellsize_axis = jnp.asarray(_fill(cellsize, len(kvec)))[axis]
+        return _multiply(value, _gradient_eigenvalue(_select_axis(kvec, axis), order=order, cellsize=cellsize_axis, zero_nyquist=zero_nyquist))
 
     fn.kind = 'circular'
     return fn
@@ -92,20 +119,11 @@ def hessian(axis1: int, axis2: int, order: int | None=None, cellsize: float=1.):
     traced indices there too.
     """
     def fn(value, kvec):
-        cell = jnp.asarray(_fill(cellsize, len(kvec)))
+        cellsizes = jnp.asarray(_fill(cellsize, len(kvec)))
         kernel = -1.
         for axis in [axis1, axis2]:
-            w = _select_axis(kvec, axis)
-            if order is None:
-                ki = w
-            elif order == 2:
-                ki = jnp.sin(w)
-            elif order == 4:
-                ki = (8. * jnp.sin(w) - jnp.sin(2. * w)) / 6.
-            else:
-                raise ValueError('only orders None (spectral), 2 and 4 are supported, got {}'.format(order))
-            kernel = kernel * ki / cell[axis]
-        return value * kernel
+            kernel = kernel * _derivative_wavenumber(_select_axis(kvec, axis), order=order) / cellsizes[axis]
+        return _multiply(value, kernel)
 
     fn.kind = 'circular'
     return fn
@@ -116,7 +134,7 @@ def laplace(order: int | None=None, cellsize: float=1.):
     Return the Laplace kernel :math:`-k^{2}`, see :func:`gradient` for parameters.
     """
     def fn(value, kvec):
-        return value * _laplace_eigenvalue(kvec, order=order, cellsize=cellsize)
+        return _multiply(value, _laplace_eigenvalue(kvec, order=order, cellsize=cellsize))
 
     fn.kind = 'circular'
     return fn
@@ -130,26 +148,10 @@ def invlaplace(order: int | None=None, cellsize: float=1.):
     :math:`\phi` such that :math:`\nabla^{2} \phi = \delta`. See :func:`gradient` for parameters.
     """
     def fn(value, kvec):
-        return value * _laplace_eigenvalue_inverse(kvec, order=order, cellsize=cellsize)
+        return _multiply(value, _laplace_eigenvalue_inverse(kvec, order=order, cellsize=cellsize))
 
     fn.kind = 'circular'
     return fn
-
-
-def _laplace_eigenvalue(kvec, order: int | None=None, cellsize: float=1.):
-    r"""Eigenvalue of the Laplace operator, :math:`\simeq -k^{2}`."""
-    cell = _fill(cellsize, len(kvec))
-    kk = 0.
-    for axis, w in enumerate(kvec):
-        if order is None:
-            kk = kk - (w / cell[axis])**2
-        elif order == 2:
-            kk = kk + 2. * (jnp.cos(w) - 1.) / cell[axis]**2
-        elif order == 4:
-            kk = kk - (jnp.cos(2. * w) - 16. * jnp.cos(w) + 15.) / (6. * cell[axis]**2)
-        else:
-            raise ValueError('only orders None (spectral), 2 and 4 are supported, got {}'.format(order))
-    return kk
 
 
 def gaussian(radius: float=0., cellsize: float=1.):
@@ -157,9 +159,9 @@ def gaussian(radius: float=0., cellsize: float=1.):
     Return the Gaussian smoothing kernel :math:`e^{-(k R)^{2} / 2}`, with :math:`R` the input ``radius``.
     """
     def fn(value, kvec):
-        cell = _fill(cellsize, len(kvec))
-        k2 = sum((w / cell[axis])**2 for axis, w in enumerate(kvec))
-        return value * jnp.exp(-0.5 * k2 * radius**2)
+        cellsizes = _fill(cellsize, len(kvec))
+        k2 = sum((kaxis / cellsizes[axis])**2 for axis, kaxis in enumerate(kvec))
+        return _multiply(value, jnp.exp(-0.5 * k2 * radius**2))
 
     fn.kind = 'circular'
     return fn
@@ -169,15 +171,8 @@ def transfer(k, values, cellsize: float=1.):
     r"""
     Return a kernel multiplying by a tabulated function of :math:`|k|`, linearly interpolated.
 
-    This is how a calibrated correction is applied to a field --- most usefully :math:`C(k)`, the
-    amplitude a particle mesh loses at finite force resolution. A coarse run keeps the *phases* of a
-    converged one (the cross-correlation stays above 0.98 well past :math:`k = 0.5` at the
-    resolutions of interest) and only loses power, so one function of :math:`|k|` puts the amplitude
-    back, and what remains is the part that is genuinely uncorrelated.
-
-    Beyond the tabulated range the end values are held, not extrapolated: a transfer function
-    measured only where the reference is trustworthy should not be continued into the region where
-    it is not.
+    This applies a calibrated correction to a field, for instance :math:`C(k)`, the amplitude a
+    particle mesh loses at finite force resolution. Beyond the tabulated range the end values are held, not extrapolated.
 
     Parameters
     ----------
@@ -191,9 +186,9 @@ def transfer(k, values, cellsize: float=1.):
     k, values = jnp.asarray(k), jnp.asarray(values)
 
     def fn(value, kvec):
-        cell = _fill(cellsize, len(kvec))
-        knorm = jnp.sqrt(sum((w / cell[axis])**2 for axis, w in enumerate(kvec)))
-        return value * jnp.interp(knorm, k, values, left=values[0], right=values[-1])
+        cellsizes = _fill(cellsize, len(kvec))
+        knorm = jnp.sqrt(sum((kaxis / cellsizes[axis])**2 for axis, kaxis in enumerate(kvec)))
+        return _multiply(value, jnp.interp(knorm, k, values, left=values[0], right=values[-1]))
 
     fn.kind = 'circular'
     return fn
@@ -204,8 +199,8 @@ def tophat(kcut: float=np.inf, cellsize: float=1.):
     Return the sharp-:math:`k` filter, :math:`1` for :math:`k < k_\mathrm{cut}`, :math:`0` beyond.
     """
     def fn(value, kvec):
-        cell = _fill(cellsize, len(kvec))
-        k2 = sum((w / cell[axis])**2 for axis, w in enumerate(kvec))
+        cellsizes = _fill(cellsize, len(kvec))
+        k2 = sum((kaxis / cellsizes[axis])**2 for axis, kaxis in enumerate(kvec))
         return jnp.where(k2 <= kcut**2, value, 0.)
 
     fn.kind = 'circular'

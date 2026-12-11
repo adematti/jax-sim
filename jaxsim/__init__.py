@@ -82,6 +82,35 @@ class PyramidAttrs(_Attrs):
 
 
 @dataclass(frozen=True, init=False, eq=False)
+class PPAttrs(_Attrs):
+    r"""
+    Settings of the short-range particle-particle force, see :mod:`~jaxsim.pp`. Lengths are in
+    units of the cell of the force mesh --- one mean interparticle spacing when the force mesh is
+    the particle grid.
+
+    Parameters
+    ----------
+    rsplit : float, default=0.75
+        Scale :math:`r_{s}` of the force split. The mesh solves the potential filtered by
+        :math:`e^{-k^{2} r_{s}^{2}}`, and the particles sum the rest. Gadget's TreePM default is 1.25,
+        which gives the same clustering at about twice the cost.
+    rcut : float, default=4.5
+        Range of the particle-particle force, in units of ``rsplit``.
+    softening : float, default=0.04
+        Plummer-equivalent softening length :math:`\epsilon`, the force being Newtonian beyond
+        :math:`2.8 \epsilon`. The default is 1/25 of the cell.
+    a_start : float, default=0.2
+        Scale factor from which the short-range force is turned on. Steps starting earlier are
+        plain particle-mesh steps, on the unfiltered potential. Starting the pair force at a = 0
+        loses power on intermediate scales (6-8% at k = 0.3 h/Mpc against AbacusSummit).
+    """
+    rsplit: float = 0.75
+    rcut: float = 4.5
+    softening: float = 0.04
+    a_start: float = 0.2
+
+
+@dataclass(frozen=True, init=False, eq=False)
 class SimAttrs(_Attrs):
     r"""
     Settings of the numerical scheme, shared by the LPT and particle-mesh solvers.
@@ -121,6 +150,15 @@ class SimAttrs(_Attrs):
         the scales of augmented LPT, which is an argument of :func:`~jaxsim.lpt.alpt` itself.
     pyramid : PyramidAttrs, int, dict, default=None
         Multi-scale force solve, see :class:`PyramidAttrs`. A bare number is its number of levels.
+    pp : PPAttrs, bool, dict, default=None
+        Short-range particle-particle force of :func:`~jaxsim.nbody.nbody`, see :class:`PPAttrs`:
+        ``None`` (or ``False``) for a pure particle-mesh run, ``True`` for the default P3M settings.
+    backend : str, default='jax'
+        Painting and reading of the particle-mesh force of :func:`~jaxsim.nbody.nbody`. With 'jax' they are
+        jaxpower's. With 'cuda' they are the GPU kernels of :mod:`~jaxsim.resample`, which give the same force
+        but run forward only, on one device, without interlacing or smoothing.
+    low_memory : bool, default=False
+        With ``backend='cuda'``, solve the force one component at a time, which takes less memory and more time.
     """
     mattrs: MeshAttrs = None
     resampler: str | Callable = 'cic'
@@ -131,11 +169,29 @@ class SimAttrs(_Attrs):
     laplace_order: int | None = None
     smoothing: float = 0.
     pyramid: PyramidAttrs = PyramidAttrs()
+    pp: PPAttrs | None = None
+    backend: str = 'jax'
+    low_memory: bool = False
 
     def __init__(self, attrs=None, **kwargs):
         super().__init__(attrs, **kwargs)
         object.__setattr__(self, 'pyramid', PyramidAttrs(self.pyramid))
+        # None or False for no pair force, True for the default settings
+        pp = None if self.pp is None or self.pp is False else PPAttrs() if self.pp is True else PPAttrs(self.pp)
+        object.__setattr__(self, 'pp', pp)
 
+
+# The CUDA kernels, registered with XLA once for all. A build without a CUDA compiler has no extension, and then
+# backend='cuda' and the pair force are unavailable.
+try:
+    from . import _cuda
+except ImportError:
+    _cuda = None
+else:
+    import jax
+    for name, capsule in _cuda.registrations().items():
+        jax.ffi.register_ffi_target(name, capsule, platform='CUDA')
+    del jax, name, capsule
 
 from .background import Background
 from .lpt import lpt, alpt, compute_forces, compute_lpt_sources, compute_potential, compute_lpt2_source, compute_lpt_displacements, compute_alpt_sources, compute_sc_delta
@@ -144,6 +200,6 @@ from .utils import generate_grid_positions, unravel_grid, rsd_positions, velocit
 from .pyramid import reduce_mesh, expand_mesh, iter_pyramid_forces
 from .ic import generate_gaussian_mesh
 from .lensing import ConvergenceMap
-from . import kernels
+from . import kernels, pp
 
 __version__ = '0.0.1'

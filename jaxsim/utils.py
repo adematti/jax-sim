@@ -10,45 +10,6 @@ from jax import numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from jaxpower import MeshAttrs, ParticleField
-from jaxpower.mesh import default_sharding_mesh
-from jax.experimental.shard_map import shard_map
-
-
-@default_sharding_mesh
-def _local_ravel(value, shape: tuple=-1, sharding_mesh: jax.sharding.Mesh=None):
-    """
-    Flatten an array, *within* each device when it is sharded.
-
-    A global reshape would reorder the array across devices --- under a pencil decomposition a
-    device's block is not a contiguous range of the flat index --- and every use of the result would
-    start with a redistribution. Applying the reshape inside a :func:`shard_map` instead keeps each
-    element on the device that already held it. Same helper as :mod:`webjax`'s, where it also serves
-    the inverse direction; it would be better placed in :mod:`jaxpower`, next to the mesh attributes.
-    """
-    value = getattr(value, 'value', value)  # in case it is a mesh
-    if not sharding_mesh.axis_names:
-        return jnp.reshape(value, shape)
-    return shard_map(lambda value: jnp.reshape(value, shape), mesh=sharding_mesh,
-                     in_specs=P(*sharding_mesh.axis_names), out_specs=P(sharding_mesh.axis_names))(value)
-
-
-@default_sharding_mesh
-def _local_unravel(value, shape: tuple, sharding_mesh: jax.sharding.Mesh=None):
-    """
-    The inverse of :func:`_local_ravel`: give a flat, block-sharded array its grid shape back.
-
-    ``shape`` is the *global* one; each device reshapes to its own share of it, so the specs are
-    :func:`_local_ravel`'s read backwards --- the flat axis carries the blocks of every sharded mesh
-    axis at once, the grid axes carry one each.
-    """
-    value = getattr(value, 'value', value)  # in case it is a mesh
-    names = sharding_mesh.axis_names
-    if not names:
-        return jnp.reshape(value, shape)
-    # the mesh is split along its leading axes, so a device holds that many fewer nodes along each
-    local = tuple(size // sharding_mesh.shape[name] for name, size in zip(names, shape)) + tuple(shape[len(names):])
-    return shard_map(lambda value: jnp.reshape(value, local), mesh=sharding_mesh,
-                     in_specs=P(names), out_specs=P(*names))(value)
 
 
 def unravel_grid(mattrs: MeshAttrs, value, meshsize=None):
@@ -97,7 +58,14 @@ def unravel_grid(mattrs: MeshAttrs, value, meshsize=None):
     # at 2^31 on the sizes this is for --- 1152^3 particles of 3 coordinates is already 4.6e9
     assert math.prod(shape) == value.size, \
         'cannot lay {:d} particles out on a {} grid'.format(value.shape[0], 'x'.join(map(str, meshsize)))
-    return _local_unravel(value, shape)
+    sharding_mesh = mattrs.sharding_mesh
+    names = sharding_mesh.axis_names
+    if not names:
+        return jnp.reshape(value, shape)
+    # Each device reshapes its own share: the mesh is split along its leading axes, so a device holds that many fewer nodes along each.
+    # The flat axis carries the blocks of every sharded mesh axis at once, the grid axes carry one each
+    local_shape = tuple(size // sharding_mesh.shape[name] for name, size in zip(names, shape)) + tuple(shape[len(names):])
+    return jax.shard_map(lambda value: jnp.reshape(value, local_shape), mesh=sharding_mesh, in_specs=P(names), out_specs=P(*names))(value)
 
 
 def generate_grid_positions(mattrs: MeshAttrs, meshsize=None):
@@ -122,14 +90,23 @@ def generate_grid_positions(mattrs: MeshAttrs, meshsize=None):
     if meshsize is not None:
         mattrs = mattrs.clone(meshsize=meshsize)
 
-    # jitted: eagerly every broadcast is materialised, and a grid worth 12 bytes a particle peaks at
-    # 76 to build (2.7 s at 512^3 over four GPUs, against 2 ms compiled) --- the largest transient of
-    # a whole run, hence what sets the mesh that fits: see claude_cosmosim/README.md.
+    sharding_mesh = mattrs.sharding_mesh
+
+    def local_ravel(value):
+        # Flatten within each device: a global reshape would reorder the array across devices, a device's block not being
+        # a contiguous range of the flat index under a pencil decomposition
+        if not sharding_mesh.axis_names:
+            return jnp.reshape(value, -1)
+        return jax.shard_map(lambda value: jnp.reshape(value, -1), mesh=sharding_mesh,
+                             in_specs=P(*sharding_mesh.axis_names), out_specs=P(sharding_mesh.axis_names))(value)
+
+    # Jitted: eagerly every broadcast is materialised, and a grid of 12 bytes a particle peaks at 76 to build,
+    # the largest transient of a whole run
     @jax.jit
     def build():
         # `rcoords` is sharding aware: each device already gets the coordinates of its own block
-        coords = mattrs.rcoords(kind='position', sparse=False)
-        return jnp.column_stack([_local_ravel(coord) for coord in coords])
+        coordinates = mattrs.rcoords(kind='position', sparse=False)
+        return jnp.column_stack([local_ravel(coordinate) for coordinate in coordinates])
 
     return build()
 
@@ -183,7 +160,7 @@ def rsd_positions(positions, velocities, attrs: MeshAttrs=None, background=None,
     positions : jax.Array
     """
     z = 1. / a - 1.  # the background follows cosmoprimo and takes redshift
-    growth = background.growth_factor(z) * background.growth_rate(z)
+    factor = background.growth_factor(z) * background.growth_rate(z)  # D_1 f_1
     if isinstance(los, str) and los == 'local':
         assert attrs is not None, 'provide the mesh attributes, attrs=..., for a local line-of-sight'
         vlos = positions - attrs.boxcenter
@@ -195,7 +172,7 @@ def rsd_positions(positions, velocities, attrs: MeshAttrs=None, background=None,
         else:
             vlos = np.asarray(los, dtype='f8')
             vlos = vlos / np.sqrt(np.sum(vlos**2))
-    return positions + growth * jnp.sum(velocities * vlos, axis=-1)[..., None] * vlos
+    return positions + factor * jnp.sum(velocities * vlos, axis=-1)[..., None] * vlos
 
 
 def velocity_to_peculiar(velocities, background=None, a: float=1.):

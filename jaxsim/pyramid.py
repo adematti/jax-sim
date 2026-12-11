@@ -19,10 +19,14 @@ from functools import partial
 import numpy as np
 import jax
 from jax import numpy as jnp
+from jax.sharding import PartitionSpec as P
 
-from jaxpower import MeshAttrs, RealMeshField
+from jaxpower import RealMeshField, ComplexMeshField
+from jaxpower.mesh import pad_halo, exchange_halo, get_sharding_mesh
+from jaxpower.resamplers import get_resampler
 
-from . import kernels
+from . import SimAttrs, kernels, utils
+from .lpt import compute_potential
 
 
 # 1D B-spline (binomial) coefficients, as in FlowPM's get_bspline_kernel
@@ -39,28 +43,21 @@ def get_bspline_kernel(order: int=6):
 
 
 def smooth(value, kernel, axis: int, stride: int=1):
-    """
-    Convolve along ``axis`` with a 1D kernel, periodically, subsampling by ``stride`` on the way.
-
-    Each tap is a periodic strided gather, so the output is already subsampled and the
-    full-resolution smoothed field never exists.
-
-    Note
-    ----
-    ``jax.lax.conv_general_dilated`` would be the natural expression of this, but with such a
-    degenerate kernel (1, 1, 7, 1, 1) cuDNN picks an algorithm whose workspace is *184 bytes per
-    cell* --- 70 GB per device at 1152^3 --- and is 25 times slower than these gathers.
-    """
-    n = value.shape[axis]
+    """Convolve along ``axis`` with a 1D kernel, periodically, subsampling by ``stride`` on the way."""
+    # Each tap is a periodic strided gather, so the output is already subsampled and the full-resolution smoothed field never exists.
+    # jax.lax.conv_general_dilated would be the natural expression of this, but with such a degenerate kernel (1, 1, 7, 1, 1)
+    # cuDNN picks an algorithm whose workspace is 184 bytes per cell (70 GB per device at 1152^3), and runs 25 times slower than these gathers.
+    size = value.shape[axis]
     half = len(kernel) // 2
-    index = np.arange(0, n, stride)
-    toret = None
+    index = np.arange(0, size, stride)
+    smoothed = None
     for shift, weight in enumerate(kernel):
-        if weight == 0.: continue
-        taken = jnp.take(value, (index + shift - half) % n, axis=axis, unique_indices=False, indices_are_sorted=False)
+        if weight == 0.:
+            continue
+        taken = jnp.take(value, (index + shift - half) % size, axis=axis, unique_indices=False, indices_are_sorted=False)
         term = taken * jnp.asarray(weight, dtype=value.dtype)
-        toret = term if toret is None else toret + term
-    return toret
+        smoothed = term if smoothed is None else smoothed + term
+    return smoothed
 
 
 def reduce_value(value, levels: int=1, order: int=6, antialias: int=2):
@@ -80,7 +77,7 @@ def expand_value(value, levels: int=1, order: int=6):
     """Insert zeros and smooth, ``levels`` times; see :func:`expand_mesh`. Operates on a raw array."""
     kernel = get_bspline_kernel(order)
     for level in range(levels):
-        fine = jnp.zeros(tuple(2 * s for s in value.shape), dtype=value.dtype)
+        fine = jnp.zeros(tuple(2 * size for size in value.shape), dtype=value.dtype)
         fine = fine.at[(slice(None, None, 2),) * value.ndim].set(value)
         for axis in range(value.ndim):
             fine = smooth(fine, kernel, axis)
@@ -148,11 +145,6 @@ def iter_pyramid_forces(mesh, positions=None, simattrs=None, **kwargs):
     -------
     forces : generator
     """
-    from jaxpower import RealMeshField, ComplexMeshField
-    from . import SimAttrs
-    from .lpt import compute_potential
-    from . import utils
-
     simattrs = SimAttrs(simattrs, **kwargs)
     pyramid = simattrs.pyramid
     levels, order, antialias, halo, local = pyramid.levels, pyramid.order, pyramid.antialias, pyramid.halo, pyramid.local
@@ -160,8 +152,8 @@ def iter_pyramid_forces(mesh, positions=None, simattrs=None, **kwargs):
         assert not isinstance(mesh, (RealMeshField, ComplexMeshField)), 'provide positions where to read the force'
         positions = mesh
 
-    # the density is kept in real space throughout: the whole point is to never transform the fine
-    # mesh globally, so painting must not go through a distributed FFT either
+    # The density is kept in real space throughout: the fine mesh is never transformed globally,
+    # so painting must not go through a distributed FFT either
     fine = to_real_delta(mesh, simattrs)
     attrs = fine.attrs
     if local is None:  # distributed: this is the whole point, the fine solve stays on the device
@@ -192,17 +184,10 @@ def iter_pyramid_forces(mesh, positions=None, simattrs=None, **kwargs):
         yield utils.read(long + short, positions, resampler=simattrs.resampler, halo_add=simattrs.halo_add)
 
 
+# Jitted at module level, since a shard_map built at each call misses jax's compilation cache
 @partial(jax.jit, static_argnames=('halo_size',))
 def _crop_halo(value, halo_size: int=0):
-    """
-    Crop the halo of a sharded array (contrary to jaxpower's ``unpad_halo``, without summing it).
-
-    Jitted at module level: a ``shard_map`` built at each call misses jax's compilation cache.
-    """
-    from jax.sharding import PartitionSpec as P
-    from jax import shard_map
-    from jaxpower.mesh import get_sharding_mesh
-
+    """Crop the halo of a sharded array, without summing it (contrary to jaxpower's ``unpad_halo``)."""
     sharding_mesh = get_sharding_mesh()
 
     def crop(value):
@@ -212,54 +197,45 @@ def _crop_halo(value, halo_size: int=0):
             slices.append(slice(halo_size, value.shape[axis] - halo_size) if keep else slice(None))
         return value[tuple(slices)]
 
-    return shard_map(crop, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),), out_specs=P(*sharding_mesh.axis_names))(value)
+    return jax.shard_map(crop, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),), out_specs=P(*sharding_mesh.axis_names))(value)
 
 
+# Jitted at module level, like _crop_halo
 @partial(jax.jit, static_argnames=('levels', 'order', 'antialias', 'halo', 'kind'))
 def _filter_halo(value, levels: int=1, order: int=6, antialias: int=2, halo: int=0, kind: str='reduce'):
     """
     Apply REDUCE or EXPAND to each device's block, with a halo taken from its neighbours,
-    and crop what the change of resolution makes of that halo. Jitted at module level, see :func:`_crop_halo`.
+    and crop what the change of resolution makes of that halo.
     """
-    from jax.sharding import PartitionSpec as P
-    from jax import shard_map
-    from jaxpower.mesh import pad_halo, exchange_halo, get_sharding_mesh
-
     sharding_mesh = get_sharding_mesh()
-    fn = partial(reduce_value, levels=levels, order=order, antialias=antialias) if kind == 'reduce' \
-         else partial(expand_value, levels=levels, order=order)
-    out_scale = 0.5**levels if kind == 'reduce' else 2**levels
-    crop = halo * out_scale
+    if kind == 'reduce':
+        filter_block = partial(reduce_value, levels=levels, order=order, antialias=antialias)
+        scale = 0.5**levels
+    else:
+        filter_block = partial(expand_value, levels=levels, order=order)
+        scale = 2**levels
+    crop = halo * scale
     assert crop == int(crop), 'halo {:d} is not a multiple of the resolution change'.format(halo)
 
     value, _ = pad_halo(value, halo_size=halo, factor=1, sharding_mesh=sharding_mesh)
     value = exchange_halo(value, halo_size=halo, sharding_mesh=sharding_mesh)
-    value = shard_map(fn, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),),
-                      out_specs=P(*sharding_mesh.axis_names))(value)
+    value = jax.shard_map(filter_block, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),),
+                          out_specs=P(*sharding_mesh.axis_names))(value)
     return _crop_halo(value, halo_size=int(crop))
 
 
 def to_real_delta(mesh, simattrs=None, **kwargs):
-    """
-    Return the density contrast of input mesh or particles, in *real* space.
-
-    The density every source starts from, without ever transforming the fine mesh
-    globally: particles are painted directly to a real mesh, which is what the pyramid needs.
-    """
-    from jaxpower import RealMeshField, ComplexMeshField
-    from . import SimAttrs
-    from . import utils
-
+    """Return the density contrast of input mesh or particles, in *real* space."""
+    # Particles are painted directly to a real mesh, so that the fine mesh is never transformed globally
     simattrs = SimAttrs(simattrs, **kwargs)
     if not isinstance(mesh, (RealMeshField, ComplexMeshField)):  # positions
         assert simattrs.mattrs is not None, 'provide the mesh attributes, attrs=..., to paint input positions'
-        toret = utils.paint(mesh, simattrs.mattrs, normalize=True, out='real', resampler=simattrs.resampler,
+        delta = utils.paint(mesh, simattrs.mattrs, normalize=True, out='real', resampler=simattrs.resampler,
                             halo_add=simattrs.halo_add) - 1.
         if simattrs.compensate:  # the only place a global transform would be needed
-            from jaxpower.resamplers import get_resampler
             kernel = get_resampler(simattrs.resampler).compensate
-            toret = toret.r2c().apply(kernel).apply(kernel).c2r()  # painting and reading windows
-        return toret
+            delta = delta.r2c().apply(kernel).apply(kernel).c2r()  # painting and reading windows
+        return delta
     if isinstance(mesh, ComplexMeshField):
         return mesh.c2r()
     return mesh
@@ -289,13 +265,8 @@ def iter_local_forces(delta, axis=None, halo: int=16, levels: int=2, order: int=
     -------
     forces : generator of RealMeshField
     """
-    from jax.sharding import PartitionSpec as P
-    from jax import shard_map
-    from jaxpower.mesh import pad_halo, exchange_halo
-
     attrs = delta.attrs
     sharding_mesh = attrs.sharding_mesh
-    cellsize = np.asarray(attrs.cellsize)
     value = delta.value
     if sharding_mesh.axis_names:
         value, _ = pad_halo(value, halo_size=halo, factor=1, sharding_mesh=sharding_mesh)
@@ -304,45 +275,38 @@ def iter_local_forces(delta, axis=None, halo: int=16, levels: int=2, order: int=
     for iaxis in range(len(attrs.meshsize)) if axis is None else [axis]:
         force = _local_force(value, axis=iaxis, levels=levels, order=order, antialias=antialias,
                              gradient_order=gradient_order, laplace_order=laplace_order,
-                             cellsize=tuple(np.asarray(cellsize).tolist()),
+                             cellsize=tuple(attrs.cellsize.tolist()),
                              sharded=bool(sharding_mesh.axis_names))
         if sharding_mesh.axis_names:
             force = _crop_halo(force, halo_size=halo)
         yield RealMeshField(force, attrs=attrs)
 
 
+# Jitted at module level, like _crop_halo: otherwise the whole graph is recompiled at each call,
+# which costs two orders of magnitude more than the computation itself
 @partial(jax.jit, static_argnames=('axis', 'levels', 'order', 'antialias', 'gradient_order', 'laplace_order', 'cellsize', 'sharded'))
 def _local_force(value, axis: int=0, levels: int=2, order: int=6, antialias: int=2,
                  gradient_order: int | None=None, laplace_order: int | None=None,
                  cellsize: tuple=(1., 1., 1.), sharded: bool=False):
-    """
-    Poisson solve, gradient and high-pass on one block, jitted.
-
-    Module level and jitted, so that the compiled version is reused: building the ``shard_map``
-    anew at each call misses jax's cache, and the whole graph is recompiled every time --- which
-    costs two orders of magnitude more than the computation itself.
-    """
-    from jax.sharding import PartitionSpec as P
-    from jax import shard_map
-    from jaxpower.mesh import get_sharding_mesh
-
+    """Return the high-passed force along ``axis``, solved on each block."""
     cellsize = np.array(cellsize)
 
     def local(value):
         shape = value.shape
-        kvec = [2. * np.pi * np.fft.fftfreq(s) if iaxis < len(shape) - 1 else 2. * np.pi * np.fft.rfftfreq(s)
-                for iaxis, s in enumerate(shape)]  # circular units, as in jaxsim.kernels
-        kvec = [k.reshape([-1 if jaxis == iaxis else 1 for jaxis in range(len(shape))]) for iaxis, k in enumerate(kvec)]
-        toret = jnp.fft.rfftn(value)
-        toret = toret * kernels._laplace_eigenvalue_inverse(kvec, order=laplace_order, cellsize=cellsize)
-        toret = toret * kernels._gradient_eigenvalue(kvec[axis], order=gradient_order, cellsize=cellsize[axis])
-        toret = -jnp.fft.irfftn(toret, s=shape).astype(value.dtype)
-        # high-pass: what the coarse solve provides is subtracted here
-        return toret - expand_value(reduce_value(toret, levels=levels, order=order, antialias=antialias),
+        # Circular units, as in jaxsim.kernels
+        kvec = [2. * np.pi * np.fft.fftfreq(size) if iaxis < len(shape) - 1 else 2. * np.pi * np.fft.rfftfreq(size)
+                for iaxis, size in enumerate(shape)]
+        kvec = [kaxis.reshape([-1 if jaxis == iaxis else 1 for jaxis in range(len(shape))]) for iaxis, kaxis in enumerate(kvec)]
+        force = jnp.fft.rfftn(value)
+        force = force * kernels._laplace_eigenvalue_inverse(kvec, order=laplace_order, cellsize=cellsize)
+        force = force * kernels._gradient_eigenvalue(kvec[axis], order=gradient_order, cellsize=cellsize[axis])
+        force = -jnp.fft.irfftn(force, s=shape).astype(value.dtype)
+        # High-pass: what the coarse solve provides is subtracted here
+        return force - expand_value(reduce_value(force, levels=levels, order=order, antialias=antialias),
                                     levels=levels, order=order)
 
     if not sharded:
         return local(value)
     sharding_mesh = get_sharding_mesh()
-    return shard_map(local, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),),
-                     out_specs=P(*sharding_mesh.axis_names))(value)
+    return jax.shard_map(local, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),),
+                         out_specs=P(*sharding_mesh.axis_names))(value)

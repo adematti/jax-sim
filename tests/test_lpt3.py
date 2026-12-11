@@ -51,7 +51,7 @@ def test_3lpt_beats_2lpt():
     as the amplitude falls (`|PM - 2LPT| / eps^3` is 3.4e-3, 4.5e-3, 8.1e-3 at eps = 0.5, 0.25,
     0.125, so it is not third order at all at small amplitude). What is measurable is the regime
     where the third order term dominates the floor, at full amplitude, and there 3LPT must win
-    clearly. `fit_lpt3.py` projects the residual on the three sources and recovers their coefficients.
+    clearly. `tests/fit_lpt3.py` of jax-sim-dev projects the residual on the three sources and recovers their coefficients.
     """
     mattrs, mesh, background = get_lowk_setup()
     positions = generate_grid_positions(mattrs)
