@@ -1,5 +1,5 @@
-# The compiled part of jaxsim: the Python extension jaxsim._cuda, which holds the XLA FFI handlers of the CUDA kernels
-# in csrc/ (the short-range pair force of jaxsim.pp, painting and reading of jaxsim.resample).
+# The compiled part of jaxsim: the Python extension jaxsim._cuda, which holds the XLA FFI handler of the CUDA kernel
+# in csrc/, the short-range pair force of jaxsim.pp. Painting and reading (jaxsim.resample) use jaxpower's CUDA kernels.
 #
 # Built by pip (scikit-build-core, see pyproject.toml):
 #
@@ -10,7 +10,7 @@
 #     cmake -S . -B build -DPython_EXECUTABLE=$(which python) && cmake --build build
 #
 # On Perlmutter, on a GPU node: module load cudatoolkit/13.0 first, and -DCMAKE_CXX_COMPILER=g++.
-# Without a CUDA compiler the extension is skipped: jaxsim then runs without backend='cuda' and without the pair force.
+# Without a CUDA compiler the extension is skipped: jaxsim then runs without the pair force.
 
 cmake_minimum_required(VERSION 3.18)
 project(jaxsim LANGUAGES CXX)
@@ -46,7 +46,7 @@ if(NOT XLA_RESULT EQUAL 0)
 endif()
 message(STATUS "XLA FFI headers: ${XLA_DIR}")
 
-pybind11_add_module(jaxsim_cuda csrc/bind.cpp csrc/pp.cu csrc/resample.cu)
+pybind11_add_module(jaxsim_cuda csrc/bind.cpp csrc/pp.cu)
 set_target_properties(jaxsim_cuda PROPERTIES OUTPUT_NAME _cuda)
 target_include_directories(jaxsim_cuda PRIVATE ${XLA_DIR})
 target_compile_options(jaxsim_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)

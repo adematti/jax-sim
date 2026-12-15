@@ -1,4 +1,4 @@
-"""CUDA paint / read (jaxsim.resample) against jaxpower's, to round-off. Needs a GPU and the extension."""
+"""CUDA paint / read (jaxsim.resample, on jaxpower's kernels) against jaxpower's JAX implementation, to round-off. Needs a GPU and jaxpower's extension."""
 
 import numpy as np
 import pytest
@@ -7,19 +7,18 @@ from jax import config
 config.update('jax_enable_x64', True)
 from jax import numpy as jnp
 
-from jaxpower import MeshAttrs, ParticleField
+from jaxpower import MeshAttrs, ParticleField, resamplers
 from jaxsim import resample
-import jaxsim
 
 
 def has_cuda():
     try:
-        return jax.devices()[0].platform == 'gpu' and jaxsim._cuda is not None
+        return jax.devices()[0].platform == 'gpu' and resamplers._cuda is not None
     except RuntimeError:
         return False
 
 
-pytestmark = pytest.mark.skipif(not has_cuda(), reason='needs a GPU and the CUDA extension')
+pytestmark = pytest.mark.skipif(not has_cuda(), reason='needs a GPU and the CUDA extension of jaxpower')
 
 
 @pytest.mark.parametrize('resampler', ['cic', 'tsc', 'pcs'])
@@ -33,7 +32,8 @@ def test_paint_read(resampler, dtype):
     weights = jnp.asarray(rng.uniform(0.5, 1.5, size=size), dtype=dtype)
     tol = 1e-12 if dtype == 'f8' else 2e-5
     for w in [None, weights]:
-        ref = ParticleField(positions, w, attrs=mattrs).paint(resampler=resampler, interlacing=1, compensate=False).value
+        # the reference is jaxpower's JAX implementation: its default, backend='auto', runs the same CUDA kernel on the GPU
+        ref = ParticleField(positions, w, attrs=mattrs).paint(resampler=resampler, interlacing=1, compensate=False, backend='jax').value
         for runs in [False, True]:
             value = resample.paint(positions, mattrs, weights=w, resampler=resampler, runs=runs).value
             assert value.dtype == ref.dtype
@@ -45,7 +45,7 @@ def test_paint_read(resampler, dtype):
     meshes = [mattrs.create(kind='real', fill=jnp.asarray(rng.standard_normal(tuple(mattrs.meshsize)), dtype=dtype)) for _ in range(3)]
     values = resample.read(meshes, positions, resampler=resampler)
     for k, mesh in enumerate(meshes):
-        ref = mesh.read(positions, resampler=resampler)
+        ref = mesh.read(positions, resampler=resampler, backend='jax')
         assert np.abs(np.asarray(values[:, k]) - np.asarray(ref)).max() < tol * np.abs(np.asarray(ref)).max()
     single = resample.read(meshes[0], positions, resampler=resampler)
     assert single.shape == (size,) and np.allclose(single, values[:, 0])

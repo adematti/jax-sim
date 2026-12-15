@@ -1,4 +1,4 @@
-"""Initial conditions drawn directly in Fourier space, against the usual white-noise route."""
+"""Initial conditions drawn directly in Fourier space (jaxpower.mock.generate_gaussian_mesh, method='fourier'), against the usual white-noise route."""
 import numpy as np
 from jax import config
 config.update('jax_enable_x64', True)
@@ -8,25 +8,8 @@ from jaxpower import (MeshAttrs, BinMesh2SpectrumPoles, compute_mesh2_spectrum, 
                       generate_gaussian_mesh as generate_from_white_noise)
 
 from jaxsim import generate_gaussian_mesh
-from jaxsim.ic import _hermitian_from_real
 
-from test_lpt import pk, pkvec
-
-
-def test_remap():
-    """The real to hermitian remap is a bijection: it must lose neither a mode nor an ounce of power."""
-    from numpy import fft
-    rng = np.random.RandomState(seed=42)
-    for shape in [(8,) * 3, (6, 8, 10), (5, 8, 7), (9,) * 3, (4, 6)]:
-        value = rng.standard_normal(shape)
-        modes = np.asarray(_hermitian_from_real(jnp.asarray(value)))
-        assert modes.shape == shape[:-1] + (shape[-1] // 2 + 1,)
-        # hermitian: the modes are those of a real field
-        assert np.allclose(fft.rfftn(fft.irfftn(modes, s=shape)), modes, atol=1e-10)
-        # and a bijection: every input Gaussian ends up in the field, exactly once (Parseval)
-        power = np.prod(shape) * np.sum(fft.irfftn(modes, s=shape)**2) / (2. * np.sum(value**2))
-        print('shape {}: remapped power ratio {:.12f}'.format(shape, power))
-        assert np.allclose(power, 1., atol=1e-10)
+from test_lpt import pk, pkvec, get_binned_spectrum
 
 
 def test_hermitian():
@@ -55,7 +38,7 @@ def test_spectrum():
     """Its power spectrum must be the input one; with unitary amplitude, exactly."""
     mattrs = MeshAttrs(meshsize=128, boxsize=1000., fft_backend='jax')
     bin = BinMesh2SpectrumPoles(mattrs, edges={'step': 0.01}, ells=0)
-    ref = np.asarray(compute_mesh2_spectrum_mean(mattrs, theory=pkvec, bin=bin, los='z').get(0).value().real)
+    ref = np.asarray(compute_mesh2_spectrum_mean(mattrs, theory=get_binned_spectrum(mattrs), bin=bin, los='z').get(0).value().real)
     for unitary in [True, False]:
         mesh = generate_gaussian_mesh(mattrs, pkvec, seed=42, unitary_amplitude=unitary)
         value = np.asarray(compute_mesh2_spectrum(mesh, bin=bin, los='z').get(0).value().real)
@@ -74,7 +57,6 @@ def test_spectrum():
 
 if __name__ == '__main__':
 
-    test_remap()
     test_hermitian()
     test_zero_mode()
     test_spectrum()

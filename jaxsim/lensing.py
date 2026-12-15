@@ -13,9 +13,9 @@ which for a set of equal mass particles becomes a sum over those that cross the 
 .. math:: \kappa_{p} = \sum_{\chi < \chi_{s}} \frac{W(\chi)}{\bar{n} \chi^{2} \Delta\Omega}
                        - \int_{0}^{\chi_{s}} d\chi\, W(\chi),
 
-the last term removing the mean density. The sum is accumulated *during* the run: between two steps
-the particles that fall in the shell the light cone has swept are added to the map, so nothing has to
-be stored, and each particle is used at the time it is actually seen.
+the last term removing the mean density. Both terms are sums over shells of the light cone. The map is
+therefore the sum of those of the shells swept by each step of a run, which :func:`compute_convergence`
+returns: no particle has to be stored, and each is used at the time it is actually seen.
 """
 
 from functools import partial
@@ -30,117 +30,79 @@ import jax_healpy as jhp
 HUBBLE_DISTANCE = 2997.92458  # c / H0, in Mpc/h
 
 
-class ConvergenceMap(object):
+def compute_convergence(positions, zrange, zsource: float=0.35, background=None, boxsize: float=2000., nside: int=1024, observer=0., nreplica: int=0):
     r"""
-    A full-sky convergence map, filled shell by shell as a simulation steps.
+    Compute the full-sky convergence map of one shell of the light cone, with the mean density removed.
+
+    The convergence up to the source plane is the sum of the maps of the shells from redshift 0 to ``zsource``:
+
+    .. code-block:: python
+
+        shells = []
+
+        def callback(positions, *zrange):
+            shells.append(compute_convergence(positions, zrange, zsource=0.35, background=background, boxsize=2000., nside=1024))
+
+        nbody(mesh, background=background, a=1., nsteps=20, scan=False, callback=callback)
+        convergence = sum(shells)
 
     Parameters
     ----------
-    nside : int
-        HEALPix resolution of the map.
-    background : Background
-        Provides the comoving distance, its inverse, and :math:`\Omega_\mathrm{m}`.
-    z_source : float
+    positions : jax.Array
+        Positions of all the particles of the box, of shape (N, 3), in Mpc/h, when the light cone crosses the shell. The box is centred on 0.
+    zrange : tuple
+        Redshifts of the two edges of the shell, in any order. The part of the shell behind the source plane does not contribute.
+    zsource : float, default=0.35
         Redshift of the source plane.
-    boxsize : float
-        Size of the (periodic) box, in Mpc/h.
-    nparticles : int
-        Number of particles in the box, which sets the mean density.
-    observer : array, default=None
-        Where the observer sits, in the box coordinates. Defaults to the box centre.
+    background : Background
+        Background cosmology.
+    boxsize : float, default=2000.
+        Size of the periodic box, in Mpc/h.
+    nside : int, default=1024
+        HEALPix resolution of the map.
+    observer : float, array, default=0.
+        Position of the observer. Defaults to the box centre.
     nreplica : int, default=0
-        Periodic images of the box to include on each side. Zero keeps the light cone inside the box,
-        which requires ``chi_source`` below half the box; the map is otherwise incomplete at large
-        distance, which :meth:`report` checks.
+        Number of periodic images of the box to include on each side. With 0, the light cone must fit in the box:
+        the map misses the particles beyond half the box size otherwise.
+
+    Returns
+    -------
+    convergence : jax.Array
+        HEALPix map, of shape ``(12 * nside**2,)``.
     """
-    def __init__(self, nside: int, background=None, z_source: float=0.35, boxsize: float=2000.,
-                 nparticles: int=None, observer=None, nreplica: int=0, dtype='f8'):
-        self.nside = int(nside)
-        self.npix = jhp.nside2npix(self.nside)
-        self.background = background
-        self.z_source = float(z_source)
-        self.chi_source = float(background.comoving_radial_distance(self.z_source))
-        self.boxsize = float(boxsize)
-        self.nparticles = int(nparticles)
-        self.observer = np.zeros(3) if observer is None else np.asarray(observer)
-        self.nreplica = int(nreplica)
-        self.dtype = dtype
-        self.map = jnp.zeros(self.npix, dtype=dtype)
-        self.nadded = 0
+    npix = jhp.nside2npix(nside)
+    convergence = jnp.zeros(npix)
+    if min(zrange) >= zsource:  # the shell is entirely behind the source plane
+        return convergence
+    # The redshift is clipped, rather than the distance, which is not defined at the infinite redshift a run starts from
+    near, far, distance_source = (float(background.comoving_radial_distance(float(min(z, zsource)))) for z in [*sorted(zrange), zsource])
 
-    @property
-    def mean_density(self):
-        """Mean number density of particles, in (h/Mpc)^3."""
-        return self.nparticles / self.boxsize**3
+    def get_efficiency(distance):
+        # Lensing efficiency W, in h/Mpc
+        return 1.5 * background.Omega0_m / HUBBLE_DISTANCE**2 * distance * (1. - distance / distance_source) * (1. + background.redshift_at_distance(distance))
 
-    @property
-    def pixel_area(self):
-        """Solid angle of a pixel, in steradians."""
-        return 4. * np.pi / self.npix
-
-    def kernel(self, chi):
-        r"""Lensing efficiency :math:`W(\chi)`, in :math:`(\mathrm{Mpc}/h)^{-1}`."""
-        a = 1. / (1. + self.background.redshift_at_distance(chi))
-        return 1.5 * self.background.Omega0_m / HUBBLE_DISTANCE**2 * chi * (self.chi_source - chi) / (self.chi_source * a)
-
-    def mean_convergence(self, steps: int=4096):
-        r"""The subtraction term :math:`\int_{0}^{\chi_{s}} W d\chi`, which the mean density gives."""
-        chi = jnp.linspace(0., self.chi_source, steps)
-        return jnp.trapezoid(jnp.where(chi > 0., self.kernel(jnp.where(chi > 0., chi, 1.)), 0.), chi)
-
-    def accumulate(self, positions, z_start, z_end):
-        """
-        Add the particles the light cone has swept between two redshifts.
-
-        Positions are those of the *end* of the step: within a step the light cone moves by much less
-        than the shell is thick, so they are taken as they are.
-        """
-        chi_far = float(self.background.comoving_radial_distance(max(z_start, z_end)))
-        chi_near = float(self.background.comoving_radial_distance(min(z_start, z_end)))
-        if chi_near >= self.chi_source:  # the shell is entirely behind the source plane
-            return self
-        chi_far = min(chi_far, self.chi_source)
-        # The kernel on a distance grid, interpolated inside the jitted accumulation
-        chi_grid = jnp.linspace(0., self.chi_source, 2048)
-        kernel_grid = jnp.where(chi_grid > 0., self.kernel(jnp.where(chi_grid > 0., chi_grid, 1.)), 0.)
-        norm = 1. / (self.mean_density * self.pixel_area)
-        observer = jnp.asarray(self.observer, dtype=positions.dtype)
-        shifts = np.arange(-self.nreplica, self.nreplica + 1) * self.boxsize
-        # Scatter the shell over the periodic images that can reach it
-        for shift_x in shifts:
-            for shift_y in shifts:
-                for shift_z in shifts:
-                    # The closest this image can come to the observer, to skip the ones that cannot reach the shell
-                    corner = np.abs(np.array([shift_x, shift_y, shift_z])) - self.boxsize / 2.
-                    if np.sqrt(np.sum(np.maximum(corner, 0.)**2)) > chi_far:
-                        continue
-                    offset = jnp.asarray([shift_x, shift_y, shift_z], dtype=positions.dtype)
-                    self.map = _accumulate_image(self.map, positions + offset, self.nside, observer, chi_near, chi_far,
-                                                 chi_grid, kernel_grid, norm)
-        self.nadded += 1
-        return self
-
-    def value(self):
-        """The convergence map, with the mean density removed."""
-        return self.map - self.mean_convergence()
-
-    def report(self):
-        """A line on how well the light cone was covered, and what the map looks like."""
-        kappa = np.asarray(self.value())
-        empty = np.mean(kappa == -float(self.mean_convergence()))
-        return ('nside {:d}, z_source {:.2f} (chi = {:.0f} Mpc/h), {:d} shells: '
-                'mean {:+.2e}, rms {:.4f}, {:.1%} of pixels empty').format(
-                self.nside, self.z_source, self.chi_source, self.nadded, kappa.mean(), kappa.std(), empty)
+    distances = jnp.linspace(0., distance_source, 2048)  # W is interpolated at the particles
+    efficiency = get_efficiency(distances)
+    norm = boxsize**3 / positions.shape[0] / (4. * np.pi / npix)  # 1 / (mean density x solid angle of a pixel)
+    observer = np.broadcast_to(np.asarray(observer, dtype='f8'), 3)
+    for image in np.ndindex((2 * nreplica + 1,) * 3):
+        shift = (np.array(image) - nreplica) * boxsize
+        # Closest distance of this image of the box to the observer
+        if np.linalg.norm(np.maximum(np.abs(shift - observer) - boxsize / 2., 0.)) < far:
+            relative_positions = positions + jnp.asarray(shift - observer, dtype=positions.dtype)
+            convergence = _add_particles(convergence, relative_positions, nside, near, far, distances, efficiency, norm)
+    shell = jnp.linspace(near, far, 256)
+    return convergence - jnp.trapezoid(get_efficiency(shell), shell)
 
 
-# Module level, so that its compilation is reused from one shell to the next
+# At the module level, so that its compilation is reused from one shell to the next
 @partial(jax.jit, static_argnames=('nside',))
-def _accumulate_image(convergence, positions, nside, observer, chi_near, chi_far, chi_grid, kernel_grid, norm):
-    """Add the particles of one periodic image within the shell to the map, at their pixel with their lensing weight."""
-    relative = positions - observer
-    chi = jnp.sqrt(jnp.sum(relative**2, axis=-1))
-    inside = (chi >= chi_near) & (chi < chi_far) & (chi > 0.)
-    safe = jnp.where(inside, chi, 1.)
-    weight = jnp.where(inside, jnp.interp(safe, chi_grid, kernel_grid) * norm / safe**2, 0.)
-    pixel = jhp.vec2pix(nside, relative[..., 0], relative[..., 1], relative[..., 2])
+def _add_particles(convergence, positions, nside, near, far, distances, efficiency, norm):
+    """Add to the map the particles between the distances ``near`` and ``far`` of the observer, which is at the origin, with their lensing weight."""
+    distance = jnp.sqrt(jnp.sum(positions**2, axis=-1))
+    inside = (distance >= near) & (distance < far) & (distance > 0.)
+    distance = jnp.where(inside, distance, 1.)
+    weight = jnp.where(inside, jnp.interp(distance, distances, efficiency) * norm / distance**2, 0.)
+    pixel = jhp.vec2pix(nside, positions[..., 0], positions[..., 1], positions[..., 2])
     return convergence.at[pixel].add(weight.astype(convergence.dtype))

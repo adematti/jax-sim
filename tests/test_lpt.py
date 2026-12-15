@@ -8,8 +8,9 @@ from jax import numpy as jnp
 
 from jaxpower import MeshAttrs, RealMeshField, BinMesh2SpectrumPoles, compute_mesh2_spectrum, compute_mesh2_spectrum_mean, generate_gaussian_mesh
 
-from jaxsim import (Background, lpt, kernels, generate_grid_positions, compute_forces, compute_potential,
-                      compute_lpt2_source, compute_lpt_displacements, paint)
+from jaxsim import Background, lpt, kernels, generate_grid_positions, compute_forces, compute_potential, paint
+
+
 def make_cosmology(Omega_m=0.31, h=0.6736, **kwargs):
     """A cosmoprimo cosmology with the requested matter density, on a jax-native engine."""
     from cosmoprimo import Cosmology
@@ -49,6 +50,17 @@ def pkvec(kvec):
     return pk(jnp.sqrt(sum(kk**2 for kk in kvec)))
 
 
+def get_binned_spectrum(mattrs):
+    """
+    Return the linear power spectrum as :func:`jaxpower.compute_mesh2_spectrum_mean` takes it, ``(kedges, [values])``: one bin
+    around each distinct wavenumber norm of the mesh, holding the power spectrum at that norm, so that the mean is that of the
+    power spectrum evaluated on the mesh modes.
+    """
+    knorms = np.unique(np.sqrt(sum(np.asarray(kaxis)**2 for kaxis in mattrs.kcoords(sparse=True))))
+    kedges = np.concatenate([[0.], (knorms[:-1] + knorms[1:]) / 2., [2. * knorms[-1]]])
+    return kedges, [np.asarray(pk(knorms))]
+
+
 def get_setup(meshsize=64, boxsize=1000., seed=42, kcut=None, **kwargs):
     """
     Return mesh attributes, a Gaussian linear density contrast at :math:`a = 1`, and a background cosmology.
@@ -71,6 +83,27 @@ def to_mesh(values, mattrs):
     return RealMeshField(values.reshape(tuple(mattrs.meshsize)), attrs=mattrs)
 
 
+class SingleTerm(object):
+    """Growth factors equal to one for the requested LPT term and zero for the others: :func:`lpt` then returns the displacement of this term alone."""
+    def __init__(self, order):
+        self.order = order
+
+    def growth_factor(self, z, order=1):
+        return float(order == self.order)
+
+    dgrowth_dgrowth = growth_factor
+
+
+def get_displacement(mesh, positions, order, **kwargs):
+    """Return the displacement field of one LPT term, 1, 2, '3a', '3b' or '3c'."""
+    return lpt(mesh, positions, background=SingleTerm(order), order=int(str(order)[0]), with_velocity=False, **kwargs)[0] - positions
+
+
+def get_divergence(displacement, mattrs):
+    """Return the divergence of a displacement field given on the Lagrangian grid."""
+    return sum(to_mesh(displacement[..., axis], mattrs).r2c().apply(kernels.gradient(mattrs, axis)).c2r() for axis in range(3))
+
+
 def test_forces():
     """The divergence of the first order displacement is minus the density contrast."""
     # Cut the initial power below the Nyquist frequency, where spectral derivatives are set to zero
@@ -79,7 +112,7 @@ def test_forces():
     psi1 = compute_forces(mesh, positions, resampler='ngp')
     div = 0.
     for axis in range(3):
-        div = div + to_mesh(psi1[..., axis], mattrs).r2c().apply(kernels.gradient(axis, cellsize=mattrs.cellsize))
+        div = div + to_mesh(psi1[..., axis], mattrs).r2c().apply(kernels.gradient(mattrs, axis))
     assert np.allclose(div.c2r().value, -mesh.value, atol=1e-9 * mesh.value.std())
 
     # Finite-difference kernels only approximate the spectral ones, and converge on large scales
@@ -96,21 +129,20 @@ def test_forces():
 def test_kernels():
     """Finite-difference kernels converge to the spectral ones on large scales."""
     mattrs = MeshAttrs(meshsize=64, boxsize=1000.)
-    cellsize = mattrs.cellsize
     ones = mattrs.create(kind='complex', fill=1.)
     knorm = np.sqrt(sum(kk**2 for kk in mattrs.kcoords(kind='wavenumber', sparse=True)))
     low = knorm < mattrs.knyq.min() / 5.
     for order in [2, 4]:
         for axis in range(3):
-            ref = ones.apply(kernels.gradient(axis, cellsize=cellsize)).value
-            value = ones.apply(kernels.gradient(axis, order=order, cellsize=cellsize)).value
+            ref = ones.apply(kernels.gradient(mattrs, axis)).value
+            value = ones.apply(kernels.gradient(mattrs, axis, order=order)).value
             assert np.allclose(value[low], ref[low], rtol=0.05, atol=0.05 * np.abs(ref[low]).max())
-        ref = ones.apply(kernels.laplace(cellsize=cellsize)).value
-        value = ones.apply(kernels.laplace(order=order, cellsize=cellsize)).value
+        ref = ones.apply(kernels.laplace(mattrs)).value
+        value = ones.apply(kernels.laplace(mattrs, order=order)).value
         assert np.allclose(value[low], ref[low], rtol=0.05, atol=0.05 * np.abs(ref[low]).max())
     # The inverse Laplace kernel is the inverse of the Laplace one, except at k = 0
     for order in [None, 2, 4]:
-        value = ones.apply(kernels.laplace(order=order, cellsize=cellsize)).apply(kernels.invlaplace(order=order, cellsize=cellsize)).value
+        value = ones.apply(kernels.laplace(mattrs, order=order)).apply(kernels.invlaplace(mattrs, order=order)).value
         assert np.allclose(value[knorm > 0.], 1.)
         assert np.allclose(value[knorm == 0.], 0.)
 
@@ -118,17 +150,16 @@ def test_kernels():
 def test_lpt2_source():
     """Second order source against a direct computation of the Hessian trace terms."""
     mattrs, mesh, _ = get_setup(meshsize=32, kcut=0.05)
-    source = compute_lpt2_source(mesh)
+    source = get_divergence(get_displacement(mesh, generate_grid_positions(mattrs), order=2, resampler='ngp'), mattrs)
 
     potential = compute_potential(mesh)
-    cellsize = mattrs.cellsize
-    hess = [[potential.apply(kernels.hessian(i, j, cellsize=cellsize)).c2r().value
+    hess = [[potential.apply(kernels.hessian(mattrs, i, j)).c2r().value
              for j in range(3)] for i in range(3)]
     hess = np.array(hess)
     trace = sum(hess[i, i] for i in range(3))
     trace2 = sum(hess[i, j] * hess[j, i] for i in range(3) for j in range(3))
     ref = 0.5 * (trace**2 - trace2)
-    assert np.allclose(source.value, ref, rtol=1e-10, atol=1e-10 * np.std(ref))
+    assert np.allclose(source.value, ref - ref.mean(), rtol=1e-9, atol=1e-9 * np.std(ref))  # a divergence has no mean
 
     # The trace of the Hessian is the density contrast itself
     assert np.allclose(trace, mesh.value, atol=1e-9 * mesh.value.std())
@@ -149,7 +180,7 @@ def test_force2():
     # PCS painting and reading, with both windows deconvolved, is required to resolve
     # the second order force to the percent level
     kwargs = dict(resampler='pcs', compensate=True)
-    psi1, psi2 = compute_lpt_displacements(mesh, positions, order=2, **kwargs)
+    psi1, psi2 = (get_displacement(mesh, positions, order=order, **kwargs) for order in [1, 2])
     for lam in [0.4, 0.2]:
         pos = positions + lam * psi1
         force2 = (compute_forces(pos, pos, mattrs=mattrs, **kwargs) - lam * psi1) / lam**2
@@ -164,7 +195,7 @@ def test_growth_scaling():
     """First order displacement scales as D1, second order as D2."""
     mattrs, mesh, background = get_setup(meshsize=32)
     positions = generate_grid_positions(mattrs)
-    psi1, psi2 = compute_lpt_displacements(mesh, positions, order=2, resampler='ngp')
+    psi1, psi2 = (get_displacement(mesh, positions, order=order, resampler='ngp') for order in [1, 2])
     for a in [0.3, 0.7, 1.]:
         z = 1. / a - 1.
         displaced, _ = lpt(mesh, positions, background=background, a=a, order=1, resampler='ngp')
@@ -189,7 +220,7 @@ def test_zeldovich_spectrum(plot=False):
     spectra = {order: spectrum(lpt(mesh, background=background, a=1., order=order, resampler='ngp')) for order in [1, 2]}
     # Bin-averaged linear power spectrum, the fair reference for a measurement
     k = spectra[1].get(0).coords('k')
-    ref = compute_mesh2_spectrum_mean(mattrs, theory=pkvec, bin=bin, los='x').get(0).value()
+    ref = compute_mesh2_spectrum_mean(mattrs, theory=get_binned_spectrum(mattrs), bin=bin, los='x').get(0).value()
     for order, spec in spectra.items():
         ratio = spec.get(0).value() / ref
         low = (k > 0.005) & (k < 0.05)
@@ -213,45 +244,6 @@ def test_zeldovich_spectrum(plot=False):
         dirname.mkdir(parents=True, exist_ok=True)
         fig.savefig(dirname / 'lpt_spectrum.png', dpi=150, bbox_inches='tight')
         plt.close(fig)
-
-
-def test_alpt():
-    """Augmented LPT: limits, and consistency with 2LPT and the Zel'dovich approximation."""
-    from jaxsim import alpt, compute_sc_delta
-    mattrs, mesh, background = get_setup(meshsize=64, boxsize=500.)
-    positions = generate_grid_positions(mattrs)
-    a = 1.
-
-    # Zero smoothing: the Gaussian filter is 1 everywhere, ALPT is exactly 2LPT
-    ref_positions, ref_velocities = lpt(mesh, positions, background=background, a=a, order=2)
-    displaced, velocities = alpt(mesh, positions, background=background, a=a, order=2, smoothing=0.)
-    assert np.allclose(displaced, ref_positions)
-    assert np.allclose(velocities, ref_velocities)
-
-    # Spherical collapse is Zel'dovich at linear order, so ALPT is 1LPT for vanishing amplitude
-    ref1 = lambda eps: lpt(eps * mesh, positions, background=background, a=a, order=1)[0]
-    errors = []
-    for eps in [0.1, 0.05]:
-        displaced = alpt(eps * mesh, positions, background=background, a=a, order=1, smoothing=4.)[0]
-        errors.append(np.std(displaced - ref1(eps)) / np.std(ref1(eps) - positions))
-    print('|ALPT - 1LPT| / |1LPT| = {:.2e}, {:.2e} for eps = 0.1, 0.05'.format(*errors))
-    assert errors[0] / errors[1] > 1.5  # the difference is second order
-
-    # The spherical collapse source saturates at collapse, and is linear at low amplitude
-    delta = mesh.clone(value=jnp.linspace(-3., 3., mesh.size).reshape(mesh.shape))
-    sc = compute_sc_delta(delta, regularize=False)
-    assert np.all(sc.value <= 3.) and np.all(np.isfinite(sc.value))
-    assert np.all(sc.value[delta.value >= 1.5] == 3.)
-    small = np.abs(delta.value) < 1e-3
-    assert np.allclose(sc.value[small], delta.value[small], rtol=1e-3)
-    # And its derivative matches finite differences
-    eps = 1e-5
-    ref = (compute_sc_delta(delta + eps, regularize=False).value - compute_sc_delta(delta - eps, regularize=False).value) / (2. * eps)
-    mask = delta.value < 1.4
-    assert np.allclose(compute_sc_delta(delta, derivative=True, regularize=False).value[mask], ref[mask], rtol=1e-4)
-    # Regularization can only add collapsed cells
-    reg = compute_sc_delta(delta, regularize=True)
-    assert np.all(reg.value >= sc.value)
 
 
 def test_rsd():
@@ -297,7 +289,6 @@ if __name__ == '__main__':
     test_lpt2_source()
     test_force2()
     test_growth_scaling()
-    test_alpt()
     test_rsd()
     test_zeldovich_spectrum(plot=True)
     test_jax()

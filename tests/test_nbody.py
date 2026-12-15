@@ -15,7 +15,7 @@ def make_cosmology(Omega_m=0.31, h=0.6736, **kwargs):
     from cosmoprimo import Cosmology
     Omega_b = kwargs.pop('Omega_b', 0.05)
     return Cosmology(Omega_cdm=Omega_m - Omega_b, Omega_b=Omega_b, h=h, engine='eisenstein_hu', **kwargs)
-from test_lpt import pk, pkvec, get_setup
+from test_lpt import pk, pkvec, get_binned_spectrum, get_setup
 
 
 dirname = Path(__file__).parent / '_tests'
@@ -176,17 +176,17 @@ def test_unravel_grid():
 
 
 def test_early_start():
-    """FastPM from before the first node of the growth grid, a = exp(-6): finite, and no jump across it."""
+    """FastPM from before the first node of the growth grid, a = 1 / 501: finite, and no jump across it."""
     mattrs, mesh, background = get_setup(meshsize=32)
     run = lambda a_init: nbody(mesh, background=background, a=1., a_init=a_init, nsteps=5, solver='fastpm')[0]
     amin = float(1. / (1. + background._growth_tables()[0][0]))
     ref = run(amin)
-    for a_init in [1e-3, 2e-3]:
+    for a_init in [1e-3, 1.5e-3]:
         positions = run(a_init)
         assert np.all(np.isfinite(positions))
         # starting earlier moves the answer, but only by the little the extra steps of growth carry
         diff = np.std(positions - ref)
-        print('fastpm from a_init = {:.0e} vs from the first node: rms {:.3f} Mpc/h'.format(a_init, diff))
+        print('fastpm from a_init = {:.1e} vs from the first node: rms {:.3f} Mpc/h'.format(a_init, diff))
         assert diff < 1.
 
 
@@ -224,7 +224,7 @@ def test_spectrum(plot=False):
 
     # Bin-averaged linear power spectrum, the fair reference for a measurement
     k = spectra['1LPT'].get(0).coords('k')
-    ref = compute_mesh2_spectrum_mean(mattrs, theory=pkvec, bin=bin, los='x').get(0).value()
+    ref = compute_mesh2_spectrum_mean(mattrs, theory=get_binned_spectrum(mattrs), bin=bin, los='x').get(0).value()
     value = lambda name: spectra[name].get(0).value() / ref
     low, high = (k > 0.005) & (k < 0.05), (k > 0.1) & (k < 0.3)
     for name in spectra:

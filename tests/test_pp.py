@@ -152,11 +152,11 @@ def split_forces(meshsize=64, boxsize=128., rsplit=1.25, ntest=2000, seed=7, **k
     # one particle carries the whole volume V: paint(normalize=True) gives 1 + delta = V delta_D
     potential = compute_potential(jnp.asarray(source), simattrs)
     if rsplit is not None:
-        potential = potential.apply(pp.longrange_kernel(rsplit * cellsize, cellsize=potential.attrs.cellsize))
+        potential = potential.apply(pp.longrange_kernel(rsplit * cellsize))
     positions = jnp.asarray(source + separations)
     forces = []
     for axis in range(3):
-        force = -potential.apply(kernels.gradient(axis, cellsize=potential.attrs.cellsize)).c2r()
+        force = -potential.apply(kernels.gradient(mattrs, axis)).c2r()
         forces.append(utils.read(force, positions, resampler=simattrs.resampler))
     forces = np.stack(forces, axis=-1) / boxsize**3
     if rsplit is not None:

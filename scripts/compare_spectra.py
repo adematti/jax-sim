@@ -87,7 +87,10 @@ if __name__ == '__main__':
 
     k = np.asarray(bin.xavg)
     growth = background.growth_factor(args.a)
-    ref = growth**2 * np.asarray(compute_mesh2_spectrum_mean(mattrs, theory=pkvec, bin=bin, los='x').get(0).value())
+    # the theory in bins, one around each distinct wavenumber norm of the mesh: the mean of the power spectrum on the mesh modes
+    knorms = np.unique(np.sqrt(sum(np.asarray(kaxis)**2 for kaxis in mattrs.kcoords(sparse=True))))
+    kedges = np.concatenate([[0.], (knorms[:-1] + knorms[1:]) / 2., [2. * knorms[-1]]])
+    ref = growth**2 * np.asarray(compute_mesh2_spectrum_mean(mattrs, theory=(kedges, [np.asarray(pk(knorms))]), bin=bin, los='x').get(0).value())
 
     print('P / Plin at k = ' + ' '.join('{:6.2f}'.format(kk) for kk in [0.05, 0.1, 0.2, 0.4]))
     idx = [np.argmin(np.abs(k - kk)) for kk in [0.05, 0.1, 0.2, 0.4]]

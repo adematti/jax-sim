@@ -3,10 +3,7 @@ Third order LPT: the algebra, then the dynamics.
 
 Two tests, in order of sharpness:
 
-* the transverse source must be **divergence free**. :math:`T_i = \\epsilon_{ijk} \\phi_{,jl} \\phi^{(2)}_{,lk}`
-  is the antisymmetric part of a product of two Hessians, so it is a curl and its divergence
-  vanishes identically. Any slip in the index algebra breaks that, which makes it the cheapest way
-  to know the sources are right.
+* the transverse displacement must be **divergence free**, since it is a curl.
 * a single BullFrog step reproduces 2LPT (`test_nbody`); by the same logic, a *converged*
   particle-mesh run must be reproduced by 3LPT one order better than by 2LPT. Scaling the initial
   field by :math:`\\epsilon`, the residual of 2LPT is of order :math:`\\epsilon^{3}` and that of 3LPT
@@ -16,29 +13,18 @@ import numpy as np
 from jax import config
 config.update('jax_enable_x64', True)
 from jax import numpy as jnp
-import sys
-sys.path.insert(0, '/global/u2/a/adematti/cosmodesi/jax-sim/tests')
+from test_lpt import get_displacement, get_divergence
 from test_nbody import get_lowk_setup
-from jaxsim import lpt, nbody, generate_grid_positions, kernels
-from jaxsim.lpt import compute_lpt3_sources
+from jaxsim import lpt, nbody, generate_grid_positions
 
 
 def test_transverse_is_divergence_free():
-    """The transverse third order source is a curl, so its divergence must vanish."""
+    """The transverse third order displacement is a curl, so its divergence must vanish, contrary to that of the longitudinal ones."""
     mattrs, mesh, background = get_lowk_setup()
-    source3a, source3b, source3c = compute_lpt3_sources(mesh.r2c())
-    cellsize = mattrs.cellsize
-    divergence = 0.
-    for axis, source in enumerate(source3c):
-        divergence = divergence + source.r2c().apply(kernels.gradient(axis, cellsize=cellsize)).c2r()
-    # compared with the scale of the terms that make it up
-    scale = np.std([np.std(source.value) for source in source3c])
-    rel = float(jnp.std(divergence.value)) / (float(scale) * float(np.min(1. / cellsize)))
-    print('divergence of the transverse source, relative to its own scale: {:.2e}'.format(rel))
-    assert rel < 1e-10
-
-
-
+    positions = generate_grid_positions(mattrs)
+    divergence = {order: np.std(get_divergence(get_displacement(mesh, positions, order=order, resampler='ngp'), mattrs).value) for order in ['3a', '3b', '3c']}
+    print(f'rms divergence of the third order displacements: {divergence}')
+    assert divergence['3c'] < 1e-10 * divergence['3b']
 
 
 def test_3lpt_beats_2lpt():

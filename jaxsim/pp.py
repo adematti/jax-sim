@@ -93,7 +93,7 @@ def pair_table(rsplit: float, rcut: float, softening: float=0., size: int=4096):
     return table.astype('f4')
 
 
-def longrange_kernel(rsplit: float, cellsize):
+def longrange_kernel(rsplit: float):
     r"""
     Return the Fourier kernel :math:`e^{-k^{2} r_{s}^{2}}` that leaves the long-range part of the potential to the mesh.
 
@@ -101,15 +101,13 @@ def longrange_kernel(rsplit: float, cellsize):
     ----------
     rsplit : float
         Split scale :math:`r_{s}`, in physical units.
-    cellsize : float, array
-        Cell size of the mesh the kernel is applied to.
 
     Returns
     -------
     kernel : callable
     """
     # kernels.gaussian is exp(-k^2 R^2 / 2)
-    return kernels.gaussian(radius=np.sqrt(2.) * rsplit, cellsize=cellsize)
+    return kernels.gaussian(radius=math.sqrt(2.) * rsplit)
 
 
 def get_scales(simattrs):

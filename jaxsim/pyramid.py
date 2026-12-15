@@ -172,14 +172,14 @@ def iter_pyramid_forces(mesh, positions=None, simattrs=None, **kwargs):
 
         def iter_global_shorts():
             for axis in range(len(attrs.meshsize)):
-                short = -potential.apply(kernels.gradient(axis, order=simattrs.gradient_order, cellsize=attrs.cellsize)).c2r()
+                short = -potential.apply(kernels.gradient(attrs, axis, order=simattrs.gradient_order)).c2r()
                 yield short - expand_mesh(reduce_mesh(short, levels=levels, order=order, antialias=antialias, halo=halo),
                                           levels=levels, order=order, halo=halo // 2**levels)
 
         shorts = iter_global_shorts()
 
     for axis, short in enumerate(shorts):
-        long = -potential_coarse.apply(kernels.gradient(axis, order=simattrs.gradient_order, cellsize=potential_coarse.attrs.cellsize)).c2r()
+        long = -potential_coarse.apply(kernels.gradient(potential_coarse.attrs, axis, order=simattrs.gradient_order)).c2r()
         long = expand_mesh(long, levels=levels, order=order, halo=halo // 2**levels)
         yield utils.read(long + short, positions, resampler=simattrs.resampler, halo_add=simattrs.halo_add)
 
@@ -273,9 +273,8 @@ def iter_local_forces(delta, axis=None, halo: int=16, levels: int=2, order: int=
         value = exchange_halo(value, halo_size=halo, sharding_mesh=sharding_mesh)
 
     for iaxis in range(len(attrs.meshsize)) if axis is None else [axis]:
-        force = _local_force(value, axis=iaxis, levels=levels, order=order, antialias=antialias,
+        force = _local_force(value, attrs, axis=iaxis, levels=levels, order=order, antialias=antialias,
                              gradient_order=gradient_order, laplace_order=laplace_order,
-                             cellsize=tuple(attrs.cellsize.tolist()),
                              sharded=bool(sharding_mesh.axis_names))
         if sharding_mesh.axis_names:
             force = _crop_halo(force, halo_size=halo)
@@ -284,22 +283,19 @@ def iter_local_forces(delta, axis=None, halo: int=16, levels: int=2, order: int=
 
 # Jitted at module level, like _crop_halo: otherwise the whole graph is recompiled at each call,
 # which costs two orders of magnitude more than the computation itself
-@partial(jax.jit, static_argnames=('axis', 'levels', 'order', 'antialias', 'gradient_order', 'laplace_order', 'cellsize', 'sharded'))
-def _local_force(value, axis: int=0, levels: int=2, order: int=6, antialias: int=2,
-                 gradient_order: int | None=None, laplace_order: int | None=None,
-                 cellsize: tuple=(1., 1., 1.), sharded: bool=False):
-    """Return the high-passed force along ``axis``, solved on each block."""
-    cellsize = np.array(cellsize)
-
+@partial(jax.jit, static_argnames=('axis', 'levels', 'order', 'antialias', 'gradient_order', 'laplace_order', 'sharded'))
+def _local_force(value, mattrs, axis: int=0, levels: int=2, order: int=6, antialias: int=2,
+                 gradient_order: int | None=None, laplace_order: int | None=None, sharded: bool=False):
+    """Return the high-passed force along ``axis``, solved on each block. The cell size is that of ``mattrs``."""
     def local(value):
         shape = value.shape
-        # Circular units, as in jaxsim.kernels
+        # Circular wavenumbers of the block, which the kernels take
         kvec = [2. * np.pi * np.fft.fftfreq(size) if iaxis < len(shape) - 1 else 2. * np.pi * np.fft.rfftfreq(size)
                 for iaxis, size in enumerate(shape)]
         kvec = [kaxis.reshape([-1 if jaxis == iaxis else 1 for jaxis in range(len(shape))]) for iaxis, kaxis in enumerate(kvec)]
         force = jnp.fft.rfftn(value)
-        force = force * kernels._laplace_eigenvalue_inverse(kvec, order=laplace_order, cellsize=cellsize)
-        force = force * kernels._gradient_eigenvalue(kvec[axis], order=gradient_order, cellsize=cellsize[axis])
+        force = kernels.invlaplace(mattrs, order=laplace_order)(force, kvec)
+        force = kernels.gradient(mattrs, axis, order=gradient_order)(force, kvec)
         force = -jnp.fft.irfftn(force, s=shape).astype(value.dtype)
         # High-pass: what the coarse solve provides is subtracted here
         return force - expand_value(reduce_value(force, levels=levels, order=order, antialias=antialias),

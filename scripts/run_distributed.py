@@ -4,8 +4,9 @@ from AbacusSummit initial conditions or any linear density on a mesh, one partic
 
 The initial conditions are either a published AbacusSummit density (``ic_dens_N<N>.asdf``), converted once to a
 ``.npy`` of the linear density at a = 1 (times the file's GrowthTable[0.0]) in ``--output-dir``, or such a ``.npy``
-directly. The positions (and optionally velocities, v = dx / dD1) of each output are written as (N^3, 3) float32
-``.npy`` files in the order of the Lagrangian grid, with a JSON file of timings and memory peaks.
+directly. Each output is one ``.h5`` file, with the positions (and optionally the velocities, v = dx / dD1) on the Lagrangian grid,
+arrays (N, N, N, 3) in float32, and the mesh attributes and scale factor, written in parallel. ``jaxpower.load`` reads them back on any
+device grid, ``h5py.File(filename)['positions']`` without jax. The timings and memory peaks are in a JSON file.
 
 On Perlmutter, 2048^3 particles of AbacusSummit_base_c000_ph000 to z = 0.5 (10 steps to a = 0.4, 30 to z = 0.5) on 4 nodes,
 with NCCL through the Slingshot libfabric plugin and the latency hiding scheduler of XLA, both necessary across nodes:
@@ -21,7 +22,7 @@ with NCCL through the Slingshot libfabric plugin and the latency hiding schedule
         --ic /dvs_ro/cfs/cdirs/desi/public/cosmosim/AbacusSummit/ic/AbacusSummit_base_c000_ph000/ic_dens_N2048.asdf \\
         --devices 4x4 --a 0.4 0.666667 --nsteps 10 30 --output-dir $PSCRATCH/jaxsim --name base_c000_ph000_pm2048"
 
-On one node, ``--devices`` defaults to (number of GPUs) x 1. ``--pp --pp-from 0.4`` makes the steps after a = 0.4 P3M ones.
+``--devices`` defaults to slabs, 1 x (number of GPUs), on one node, where they are the fastest, and to the most square grid on several. ``--pp --pp-from 0.4`` makes the steps after a = 0.4 P3M ones.
 """
 
 import os
@@ -39,7 +40,8 @@ if int(os.getenv('SLURM_NTASKS', '1')) > 1:
     jax.distributed.initialize()
 from jax.experimental import multihost_utils
 
-from jaxsim import Background, distributed
+from jaxpower import MeshAttrs, create_sharding_mesh, save
+from jaxsim import Background, PPAttrs, SimAttrs, distributed, unravel_grid
 
 
 def log(*args):
@@ -47,7 +49,7 @@ def log(*args):
         print(*args, flush=True)
 
 
-def get_linear_density(filename, output_dir):
+def get_ic(filename, output_dir):
     """
     Return the linear density at a = 1, memory-mapped, and the box size (``None`` if not known).
     A published AbacusSummit ``.asdf`` density is converted once, by the first process, to a ``.npy`` in ``output_dir``.
@@ -77,41 +79,18 @@ def get_linear_density(filename, output_dir):
     return np.load(converted, mmap_mode='r'), boxsize
 
 
-def save_particles(value, layout, filename):
-    """Write the particles (P_x, P_y, n, 3) of all devices, in the order of the Lagrangian grid, into one (N^3, 3) .npy file."""
-    meshsize = layout.meshsize
-    if jax.process_index() == 0:
-        np.lib.format.open_memmap(filename, mode='w+', dtype='f4', shape=(meshsize**3, 3)).flush()
-    multihost_utils.sync_global_devices('open ' + str(filename))
-    offset = np.load(filename, mmap_mode='r').offset  # size of the .npy header
-    itemsize = 3 * np.dtype('f4').itemsize
-    # Plain writes: through a memory map, the pages of a 100 GB file on Lustre are read before being written, at a few GB a minute
-    with open(filename, 'r+b') as file:
-        for shard in value.addressable_shards:
-            ix, iy = shard.index[0].start or 0, shard.index[1].start or 0
-            # Each device holds the Lagrangian block (n_x, n_y, N) starting at node (ix n_x, iy n_y, 0)
-            block = np.asarray(shard.data, dtype='f4')[0, 0].reshape(layout.nx, layout.ny * meshsize * 3)
-            for index_x in range(layout.nx):
-                # At fixed x, the n_y N particles of the block are contiguous in the file
-                start = ((ix * layout.nx + index_x) * meshsize + iy * layout.ny) * meshsize
-                file.seek(offset + start * itemsize)
-                file.write(block[index_x].tobytes())
-    multihost_utils.sync_global_devices('close ' + str(filename))
-    log('saved', filename)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--ic', type=str, required=True, help='linear density: published AbacusSummit ic_dens_N<N>.asdf, or .npy at a = 1')
     parser.add_argument('--boxsize', type=float, default=None, help='box size, in Mpc/h; read from the .asdf header by default')
     parser.add_argument('--cosmology', type=int, default=0, help='AbacusSummit cosmology index')
-    parser.add_argument('--devices', type=str, default=None, help="device grid 'PxxPy'; default (number of GPUs)x1 on one node, required on several")
+    parser.add_argument('--devices', type=str, default=None, help="device grid 'PxxPy'; default slabs on one node, the most square grid on several")
     parser.add_argument('--a', type=float, nargs='+', default=[0.4, 1. / 1.5], help='scale factors ending each segment of steps')
     parser.add_argument('--nsteps', type=int, nargs='+', default=[10, 30], help='number of steps of each segment')
     parser.add_argument('--save', type=int, nargs='*', default=None, help='indices of the segments whose end is written; default the last one')
     parser.add_argument('--save-velocities', action='store_true', help='also write the velocities v = dx / dD1')
     parser.add_argument('--solver', type=str, default='bullfrog', choices=['bullfrog', 'fastpm'])
-    parser.add_argument('--halo', type=int, default=32, help='halo of each block, in cells, in which its particles must stay')
+    parser.add_argument('--halo', type=int, default=32, help='distance, in cells, that the particles may move out of the block of their device')
     parser.add_argument('--sort-every', type=int, default=4, help='number of steps between two sorts of the particles by cell')
     parser.add_argument('--levels', type=int, default=0, help='two-mesh split: long range on a mesh 2^levels coarser, short range local')
     parser.add_argument('--rsplit', type=float, default=1.25, help='two-mesh split scale, in coarse cells')
@@ -127,53 +106,57 @@ def main():
     if jax.process_index() == 0:
         output_dir.mkdir(parents=True, exist_ok=True)
     multihost_utils.sync_global_devices('output directory')
-    if args.devices is None:
-        if int(os.getenv('SLURM_STEP_NUM_NODES', '1')) > 1:
-            raise ValueError('--devices is required on several nodes')
-        args.devices = '{:d}x1'.format(jax.device_count())
-    devices = tuple(int(size) for size in args.devices.split('x'))
     assert len(args.a) == len(args.nsteps), 'give the number of steps of each segment'
-    save = [len(args.a) - 1] if args.save is None else args.save
+    keep = [len(args.a) - 1] if args.save is None else args.save
 
-    density, boxsize = get_linear_density(args.ic, output_dir)
+    density, boxsize = get_ic(args.ic, output_dir)
     boxsize = args.boxsize or boxsize
     assert boxsize is not None, 'give --boxsize'
-    meshsize = density.shape[0]
-    layout = distributed.Layout(meshsize=meshsize, boxsize=boxsize, boxcenter=0., devices=devices, halo=args.halo, read_all=args.read_all,
-                                levels=args.levels, rsplit=args.rsplit, pp=args.pp)
-    sharding_mesh = distributed.create_sharding_mesh(devices)
-    log('{}: {:d}^3 particles in a {:.0f} Mpc/h box over {} GPUs ({:d} processes), halo {:d} cells'.format(
-        args.name, meshsize, boxsize, devices, jax.process_count(), args.halo))
+    mattrs = MeshAttrs(meshsize=density.shape, boxsize=boxsize, dtype='f4')
+    simattrs = SimAttrs(mattrs=mattrs, resampler='tsc', compensate=True, halo_add=args.halo, low_memory=not args.read_all,
+                        pyramid=dict(levels=args.levels, rsplit=args.rsplit), pp=PPAttrs(a_start=args.pp_from) if args.pp else None)
+    devices = None
+    if args.devices is not None:
+        devices = tuple(int(size) for size in args.devices.split('x'))
+    elif int(os.getenv('SLURM_STEP_NUM_NODES', '1')) == 1:
+        devices = (1, jax.device_count())
+    sharding_mesh = create_sharding_mesh(devices, meshsize=mattrs.meshsize)
+    devices = sharding_mesh.devices.shape
+    log('{}: {:d}^3 particles in a {:.0f} Mpc/h box over {} GPUs ({:d} processes)'.format(args.name, density.shape[0], boxsize, devices, jax.process_count()))
     from cosmoprimo.fiducial import AbacusSummit
     background = Background(AbacusSummit(args.cosmology, engine='class'), mass='cb')  # AbacusSummit treats neutrinos as smooth
 
     t0 = time.time()
-    delta = distributed.make_delta_blocks(layout, sharding_mesh, distributed.tiled_block_getter(density, layout))
-    jax.block_until_ready(delta)
+    mesh = distributed.distribute_mesh(density, mattrs, sharding_mesh)
+    jax.block_until_ready(mesh)
     time_ic = time.time() - t0
-    timings, filenames = [], []
+    timings, filenames, save_times = [], [], []
 
     def callback(isnapshot, positions, velocities):
-        kinds = {'positions': positions}
+        t0 = time.time()
+        state = {'positions': positions}
         if args.save_velocities:
-            kinds['velocities'] = velocities
-        for kind, value in kinds.items():
-            filename = output_dir / '{}_a{:.4f}_{}.npy'.format(args.name, args.a[isnapshot], kind)
-            save_particles(value, layout, filename)
-            filenames.append(str(filename))
+            state['velocities'] = velocities
+        filename = output_dir / '{}_a{:.4f}.h5'.format(args.name, args.a[isnapshot])
+        with sharding_mesh:
+            # On the Lagrangian grid, the particles are in the same order whatever the device grid
+            save(filename, {name: unravel_grid(mattrs, value) for name, value in state.items()}, attrs=mattrs.__getstate__() | dict(a=args.a[isnapshot]))
+        save_times.append(time.time() - t0)
+        filenames.append(str(filename))
+        log('saved {} in {:.1f} s'.format(filename, save_times[-1]))
 
     t0 = time.time()
-    distributed.nbody(delta, layout, sharding_mesh, background, a=args.a, nsteps=args.nsteps, solver=args.solver, sort_every=args.sort_every,
-                      callback=callback, timings=None if args.no_sync else timings, keep=save, pp_from=args.pp_from, sync_every_step=not args.no_sync)
+    distributed.nbody(mesh, sharding_mesh, background, a=args.a, nsteps=args.nsteps, solver=args.solver, simattrs=simattrs, sort_every=args.sort_every,
+                      callback=callback, timings=None if args.no_sync else timings, keep=keep, sync_every_step=not args.no_sync)
     time_run = time.time() - t0  # writing the outputs included
     peak = max(device.memory_stats()['peak_bytes_in_use'] for device in jax.local_devices())
     peak = float(np.max(multihost_utils.process_allgather(np.array([peak], dtype='f8'))))
     step_times = np.array([duration for _, duration in timings]) if timings else np.full(sum(args.nsteps), np.nan)
-    info = dict(name=args.name, ic=args.ic, meshsize=meshsize, boxsize=boxsize, devices=list(devices), nprocesses=jax.process_count(),
+    info = dict(name=args.name, ic=args.ic, meshsize=density.shape[0], boxsize=boxsize, devices=list(devices), nprocesses=jax.process_count(),
                 a=args.a, nsteps=args.nsteps, solver=args.solver, halo=args.halo, sort_every=args.sort_every, levels=args.levels, rsplit=args.rsplit,
                 pp=args.pp, pp_from=args.pp_from, read_all=args.read_all, xla_flags=os.getenv('XLA_FLAGS', ''),
                 ic_blocks_s=time_ic, run_s=time_run, first_step_s=float(step_times[0]), step_median_s=float(np.median(step_times[1:])),
-                steps_sum_s=float(step_times.sum()), peak_gb=peak / 1e9, peak_bytes_per_particle=peak / layout.nlocal, outputs=filenames)
+                steps_sum_s=float(step_times.sum()), peak_gb=peak / 1e9, peak_bytes_per_particle=peak * jax.device_count() / density.size, save_s=save_times, outputs=filenames)
     log(json.dumps(info))
     if jax.process_index() == 0:
         with open(output_dir / '{}_timings.json'.format(args.name), 'w') as file:

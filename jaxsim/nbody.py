@@ -30,7 +30,7 @@ from . import kernels, utils
 from . import pp as _pp
 from . import resample as _resample
 from . import SimAttrs
-from .lpt import iter_forces, compute_lpt_sources, compute_potential, _displace, _redshift
+from .lpt import lpt, compute_potential
 from .utils import generate_grid_positions
 
 
@@ -135,11 +135,11 @@ def make_step(background, dgrowth, simattrs, solver: str='bullfrog', presorted: 
     def get_potential(positions):
         potential = compute_potential(positions, simattrs)
         if simattrs.pp:  # the mesh keeps the long range only, the particles sum the rest
-            potential = potential.apply(_pp.longrange_kernel(_pp.get_scales(simattrs)[0], cellsize=potential.attrs.cellsize))
+            potential = potential.apply(_pp.longrange_kernel(_pp.get_scales(simattrs)[0]))
         return potential
 
     def get_force(potential, axis):
-        return -potential.apply(kernels.gradient(axis, order=simattrs.gradient_order, cellsize=potential.attrs.cellsize)).c2r()
+        return -potential.apply(kernels.gradient(potential.attrs, axis, order=simattrs.gradient_order)).c2r()
 
     if simattrs.backend == 'cuda':
         unsupported = dict(gradient_order=simattrs.gradient_order not in [None, 2, 4], laplace_order=simattrs.laplace_order, smoothing=simattrs.smoothing,
@@ -254,8 +254,8 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
         are still on the mesh grid, where it reads a mesh *exactly* and anything wider would only
         smooth them, and second order because that is what both solvers are exact at.
 
-        Anything else is the caller's business: run :func:`~jaxsim.lpt.lpt` or
-        :func:`~jaxsim.lpt.alpt` with the order and the :class:`~jaxsim.SimAttrs` of their choosing,
+        Anything else is the caller's business: run :func:`~jaxsim.lpt.lpt`
+        with the order and the :class:`~jaxsim.SimAttrs` of their choosing,
         and pass the displaced state ``(positions, velocities)`` here instead of a mesh. Then
         ``positions`` no longer applies, ``a_init`` says only *when* that state is --- where the
         stepping starts --- and the mesh the forces are solved on has to come from ``simattrs``,
@@ -287,7 +287,7 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
     callback : Callable, default=None
         Called after each step, as ``callback(positions, z_start, z_end)``, with the redshifts the
         step ran between. Requires ``scan = False``, since a scanned loop has no room for it. This is
-        how :class:`~jaxsim.lensing.ConvergenceMap` fills the light cone as the run proceeds.
+        how :func:`~jaxsim.lensing.compute_convergence` maps the light cone as the run proceeds.
     sort_every : int, default=4
         With ``backend='cuda'`` and ``scan=False``: the particles are kept sorted by cell, re-sorted every
         ``sort_every`` steps (painting and reading are fastest on sorted particles; a few steps move them little),
@@ -346,45 +346,39 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
         # cic reads a mesh exactly at its nodes, which is where the particles still are, and second
         # order is what the solvers are exact at: anything else is what the displaced input is for
         lpt_simattrs = simattrs.clone(resampler=_lpt_resampler)
-        sources = compute_lpt_sources(mesh, background=background, a=a_init, order=_lpt_order, simattrs=lpt_simattrs)
-        if a_init == 0.:  # growth factors vanish: particles sit on their Lagrangian positions
-            sources = (None,) + sources[1:]
         if a_init == 0. and grid and simattrs.backend == 'cuda':
-            # On the grid nodes, reading the velocity field is the field itself: -grad nabla^-2 of the velocity source, raveled.
+            # On the grid nodes, reading the velocity field is the field itself: -grad nabla^-2 of the density, raveled.
             # Jitted, each component written into the velocity array in place: eagerly, the three component meshes, their list
             # and the stacked copy were alive at once, 30 bytes a particle on top of the state, the peak of a whole run
             @jax.jit
-            def get_grid_velocities(sources):
-                transverse = sources[2] if len(sources) > 2 else (None, None)
-                potential = compute_potential(sources[1], lpt_simattrs)
+            def get_grid_velocities(mesh):
+                potential = compute_potential(mesh, lpt_simattrs)
                 ndim = len(potential.attrs.meshsize)
                 velocities = jnp.zeros((potential.attrs.meshsize.prod(), ndim), dtype=potential.attrs.rdtype)
                 for axis in range(ndim):
-                    value = -potential.apply(kernels.gradient(axis, order=lpt_simattrs.gradient_order, cellsize=potential.attrs.cellsize)).c2r().value
-                    if transverse[1] is not None:
-                        value = value + transverse[1][axis].value
+                    value = -potential.apply(kernels.gradient(potential.attrs, axis, order=lpt_simattrs.gradient_order)).c2r().value
                     velocities = velocities.at[:, axis].set(value.ravel().astype(velocities.dtype))
                 return velocities
 
-            state = (positions, get_grid_velocities(sources))
+            state = (positions, get_grid_velocities(mesh))
         else:
-            state = _displace(sources, positions, simattrs=lpt_simattrs)
+            state = lpt(mesh, positions, background=background, a=a_init, order=_lpt_order, simattrs=lpt_simattrs)
         del positions
 
-    growth = background.growth_factor(_redshift(a_init))
+    growth = background.growth_factor(1. / jnp.asarray(a_init) - 1.)  # at infinite redshift for a_init = 0
     toret = []
     permutation = None  # with backend='cuda', unscanned: the original index of each slot of the (sorted) state
     # Compiled steps of the unscanned loop, per scheme and sorting: the step size is an argument, so that the segments do not recompile
     jitted_steps = {}
     sort_order = jax.jit(lambda positions: _resample.sort_by_cell(positions, simattrs.mattrs, resampler=simattrs.resampler)[0])
     for isnapshot, (aa, nstep) in enumerate(zip(a, nsteps)):
-        growth_stop = background.growth_factor(_redshift(aa))
+        growth_stop = background.growth_factor(1. / aa - 1.)
         dgrowth = (growth_stop - growth) / nstep
         growths = growth + dgrowth * jnp.arange(nstep)
         # with a short-range force from `a_start` on, the steps starting earlier are plain PM ones
         segments = [(simattrs, growths)]
         if simattrs.pp and simattrs.pp.a_start > 0.:
-            growth_start = background.growth_factor(_redshift(simattrs.pp.a_start))
+            growth_start = background.growth_factor(1. / simattrs.pp.a_start - 1.)
             nstep_pm = int(np.sum(np.asarray(growths) < np.asarray(growth_start) * (1. - 1e-9)))
             segments = [(simattrs.clone(pp=None), growths[:nstep_pm]), (simattrs, growths[nstep_pm:])]
         for segment_simattrs, segment_growths in segments:

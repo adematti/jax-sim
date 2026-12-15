@@ -63,12 +63,19 @@ class PyramidAttrs(_Attrs):
     local : bool, default=None
         Whether to solve the short range on each device separately. Defaults to ``True``
         when the mesh is sharded, which is the point of the scheme.
+    rsplit : float, default=1.25
+        For :mod:`~jaxsim.distributed`, which splits the force with a Gaussian, as :class:`PPAttrs`, and uses ``levels``, ``rsplit``
+        and ``rcut`` only: scale of the split, in cells of the coarse mesh.
+    rcut : float, default=4.5
+        For :mod:`~jaxsim.distributed`, reach of the short-range force, in units of ``rsplit``.
     """
     levels: int = 0
     halo: int = 16
     order: int = 6
     antialias: int = 2
     local: bool | None = None
+    rsplit: float = 1.25
+    rcut: float = 4.5
 
     def __init__(self, attrs=None, **kwargs):
         # a bare number is the number of levels, which is all most callers have to say
@@ -103,11 +110,15 @@ class PPAttrs(_Attrs):
         Scale factor from which the short-range force is turned on. Steps starting earlier are
         plain particle-mesh steps, on the unfiltered potential. Starting the pair force at a = 0
         loses power on intermediate scales (6-8% at k = 0.3 h/Mpc against AbacusSummit).
+    capacity : float, default=1.3
+        For :mod:`~jaxsim.distributed`, size of the buffers of particles received from the neighbouring devices, relative to their
+        number in a uniform distribution.
     """
     rsplit: float = 0.75
     rcut: float = 4.5
     softening: float = 0.04
     a_start: float = 0.2
+    capacity: float = 1.3
 
 
 @dataclass(frozen=True, init=False, eq=False)
@@ -146,8 +157,7 @@ class SimAttrs(_Attrs):
     laplace_order : int, default=None
         Order of the finite-difference Laplace kernel, ``None`` for the spectral one.
     smoothing : float, default=0.
-        Gaussian smoothing radius applied to the potential. This is *not* the smoothing that splits
-        the scales of augmented LPT, which is an argument of :func:`~jaxsim.lpt.alpt` itself.
+        Gaussian smoothing radius applied to the potential.
     pyramid : PyramidAttrs, int, dict, default=None
         Multi-scale force solve, see :class:`PyramidAttrs`. A bare number is its number of levels.
     pp : PPAttrs, bool, dict, default=None
@@ -155,10 +165,12 @@ class SimAttrs(_Attrs):
         ``None`` (or ``False``) for a pure particle-mesh run, ``True`` for the default P3M settings.
     backend : str, default='jax'
         Painting and reading of the particle-mesh force of :func:`~jaxsim.nbody.nbody`. With 'jax' they are
-        jaxpower's. With 'cuda' they are the GPU kernels of :mod:`~jaxsim.resample`, which give the same force
-        but run forward only, on one device, without interlacing or smoothing.
+        jaxpower's ``paint`` and ``read``, which run jaxpower's CUDA kernels on the GPU (when its extension is built;
+        differentiable once, in reverse mode) and JAX otherwise. With 'cuda' they are the same kernels driven by
+        :mod:`~jaxsim.resample`, on particles kept sorted by cell, the force read and kicked into the velocities in
+        place: the same force, forward only, on one device, without interlacing or smoothing.
     low_memory : bool, default=False
-        With ``backend='cuda'``, solve the force one component at a time, which takes less memory and more time.
+        With ``backend='cuda'``, and in :mod:`~jaxsim.distributed`, solve the force one component at a time, which takes less memory and more time.
     """
     mattrs: MeshAttrs = None
     resampler: str | Callable = 'cic'
@@ -181,8 +193,8 @@ class SimAttrs(_Attrs):
         object.__setattr__(self, 'pp', pp)
 
 
-# The CUDA kernels, registered with XLA once for all. A build without a CUDA compiler has no extension, and then
-# backend='cuda' and the pair force are unavailable.
+# The CUDA kernel of the pair force, registered with XLA once for all. A build without a CUDA compiler has no extension,
+# and then the pair force is unavailable. Painting and reading run jaxpower's CUDA kernels, registered by jaxpower.
 try:
     from . import _cuda
 except ImportError:
@@ -194,12 +206,12 @@ else:
     del jax, name, capsule
 
 from .background import Background
-from .lpt import lpt, alpt, compute_forces, compute_lpt_sources, compute_potential, compute_lpt2_source, compute_lpt_displacements, compute_alpt_sources, compute_sc_delta
+from .lpt import lpt, compute_forces, compute_potential
 from .nbody import nbody, make_step, alpha_bullfrog, alpha_fastpm
-from .utils import generate_grid_positions, unravel_grid, rsd_positions, velocity_to_peculiar, paint, read
+from .utils import generate_grid_positions, ravel_grid, unravel_grid, rsd_positions, velocity_to_peculiar, paint, read
 from .pyramid import reduce_mesh, expand_mesh, iter_pyramid_forces
 from .ic import generate_gaussian_mesh
-from .lensing import ConvergenceMap
+from .lensing import compute_convergence
 from . import kernels, pp
 
 __version__ = '0.0.1'

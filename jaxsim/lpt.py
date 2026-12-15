@@ -1,9 +1,9 @@
 r"""
-Lagrangian perturbation theory: first (Zel'dovich) and second order displacements.
+Lagrangian perturbation theory to first (Zel'dovich), second and third order, and the mesh force.
 
 Particles start on a regular grid of Lagrangian positions :math:`q` and are displaced to
 
-.. math:: x = q + D_{1}(a) \Psi^{(1)}(q) + D_{2}(a) \Psi^{(2)}(q),
+.. math:: x = q + D_{1}(a) \Psi^{(1)}(q) + D_{2}(a) \Psi^{(2)}(q) + \sum_{i \in \{a, b, c\}} D_{3i}(a) \Psi^{(3i)}(q),
 
 with :math:`\nabla \cdot \Psi^{(1)} = -\delta_\mathrm{lin}`, :math:`\nabla \cdot \Psi^{(2)} = \delta^{(2)}`,
 :math:`\delta^{(2)} = \sum_{i < j} \left( \phi_{,ii} \phi_{,jj} - \phi_{,ij}^{2} \right)`,
@@ -11,29 +11,33 @@ with :math:`\nabla \cdot \Psi^{(1)} = -\delta_\mathrm{lin}`, :math:`\nabla \cdot
 (see e.g. Eq. 3.5 and 3.7 of `Rampf, List & Hahn 2024 <https://arxiv.org/abs/2409.19049>`_,
 or Eq. 2 and 3 of `Jenkins 2010 <https://arxiv.org/abs/0910.0258>`_).
 
+With :math:`\nabla^{2} \phi^{(2)} = \delta^{(2)}`, the third order has two longitudinal terms,
+:math:`\nabla \cdot \Psi^{(3a,b)} = -\delta^{(3a,b)}`, and a transverse one, :math:`\Psi^{(3c)} = -\nabla \times \nabla^{-2} T`:
+
+.. math::
+
+    \delta^{(3a)} &= \det \phi_{,ij}, \\
+    \delta^{(3b)} &= \sum_{i < j} \left[ \frac{1}{2} \left( \phi_{,ii} \phi^{(2)}_{,jj} + \phi^{(2)}_{,ii} \phi_{,jj} \right)
+                      - \phi_{,ij} \phi^{(2)}_{,ij} \right], \\
+    T_{i} &= \epsilon_{ijk} \phi_{,jl} \phi^{(2)}_{,lk}.
+
 Velocities are the derivative of the position with respect to the growth factor,
 :math:`v = dx / dD_{1}`, which is the natural time variable of the solvers in :mod:`~jaxsim.nbody`.
 """
 
 from functools import partial
-from typing import Callable
 
 import numpy as np
 import jax
 from jax import numpy as jnp
 
-from jaxpower import RealMeshField, ComplexMeshField
+from jaxpower import RealMeshField, ComplexMeshField, iter_gradient
 from jaxpower.resamplers import get_resampler
 
 from . import kernels
 from . import utils
 from . import SimAttrs
 from .utils import generate_grid_positions
-
-
-def _redshift(a):
-    """Return the redshift of scale factor ``a``, which the background takes (``a = 0`` is infinite redshift, where the growth factors vanish)."""
-    return 1. / jnp.asarray(a) - 1.
 
 
 def compute_potential(mesh, simattrs=None, **kwargs):
@@ -64,10 +68,9 @@ def compute_potential(mesh, simattrs=None, **kwargs):
             mesh = mesh.apply(get_resampler(simattrs.resampler).compensate)
     elif isinstance(mesh, RealMeshField):
         mesh = mesh.r2c()
-    cellsize = mesh.attrs.cellsize
-    toret = mesh.apply(kernels.invlaplace(order=simattrs.laplace_order, cellsize=cellsize))
+    toret = mesh.apply(kernels.invlaplace(mesh.attrs, order=simattrs.laplace_order))
     if simattrs.smoothing:
-        toret = toret.apply(kernels.gaussian(radius=simattrs.smoothing, cellsize=cellsize))
+        toret = toret.apply(kernels.gaussian(radius=simattrs.smoothing))
     return toret
 
 
@@ -88,10 +91,8 @@ def iter_forces(mesh, positions=None, simattrs=None, **kwargs):
         assert not isinstance(mesh, (RealMeshField, ComplexMeshField)), 'provide positions where to read the force'
         positions = mesh
     potential = compute_potential(mesh, simattrs)
-    cellsize = potential.attrs.cellsize
-    for axis in range(len(potential.attrs.meshsize)):
-        force = -potential.apply(kernels.gradient(axis, order=simattrs.gradient_order, cellsize=cellsize)).c2r()
-        yield utils.read(force, positions, resampler=simattrs.resampler, halo_add=simattrs.halo_add)
+    for gradient in iter_gradient(potential, partial(kernels.gradient, potential.attrs, order=simattrs.gradient_order)):
+        yield utils.read(-gradient, positions, resampler=simattrs.resampler, halo_add=simattrs.halo_add)
 
 
 def compute_forces(mesh, positions=None, simattrs=None, **kwargs):
@@ -120,176 +121,6 @@ def compute_forces(mesh, positions=None, simattrs=None, **kwargs):
     return jnp.stack(list(iter_forces(mesh, positions, simattrs, **kwargs)), axis=-1)
 
 
-def _hessian(potential, gradient_order: int | None=None):
-    r"""
-    Return ``(i, j) -> \phi_{,ij}``, in real space, for axes that may be *traced*
-    (so that a loop over the components can be a :func:`jax.lax.scan`).
-    """
-    cellsize = potential.attrs.cellsize
-
-    def fn(i, j):
-        return potential.apply(kernels.hessian(i, j, order=gradient_order, cellsize=cellsize)).c2r().value
-
-    return fn
-
-
-def compute_lpt2_source(mesh, simattrs=None, **kwargs):
-    r"""
-    Return the second order LPT source term
-    :math:`\delta^{(2)} = \sum_{i < j} \left( \phi_{,ii} \phi_{,jj} - \phi_{,ij}^{2} \right)`,
-    with :math:`\nabla^{2} \phi = \delta`.
-
-    Parameters
-    ----------
-    mesh : RealMeshField, ComplexMeshField, jax.Array
-        Linear density contrast.
-    simattrs : SimAttrs, dict, default=None
-        Numerical scheme, see :class:`~jaxsim.SimAttrs`.
-
-    Returns
-    -------
-    mesh : RealMeshField
-    """
-    simattrs = SimAttrs(simattrs, **kwargs)
-    potential = compute_potential(mesh, simattrs)
-    attrs = potential.attrs
-    ndim = len(attrs.meshsize)
-    # the upper triangle: the independent components of a symmetric tensor
-    pairs = np.array([(i, j) for i in range(ndim) for j in range(i, ndim)])
-    hessian = _hessian(potential, gradient_order=simattrs.gradient_order)
-
-    def accumulate(carry, pair):
-        source, trace = carry
-        component = hessian(pair[0], pair[1])
-        diagonal = pair[0] == pair[1]
-        # products of diagonal terms, 0 + phi_11 phi_00 + phi_22 (phi_00 + phi_11) + ..., against
-        # minus the squared off-diagonal ones
-        return (source + jnp.where(diagonal, component * trace, -component**2), trace + jnp.where(diagonal, component, 0.)), None
-
-    # scanned rather than unrolled: one Hessian is traced, not six, and only one is ever alive.
-    # the carry is built through jaxpower, so that it is sharded the way the Hessians are
-    zero = attrs.create(kind='real', fill=0.).value
-    source = jax.lax.scan(accumulate, (zero, zero), xs=pairs)[0][0]
-    return RealMeshField(source, attrs=attrs)
-
-
-def compute_lpt3_sources(mesh, simattrs=None, **kwargs):
-    r"""
-    Return the three third order LPT sources.
-
-    With :math:`\nabla^{2} \phi = \delta` and :math:`\nabla^{2} \phi^{(2)} = \delta^{(2)}` the second order
-    potential of :func:`compute_lpt2_source`, they are the two longitudinal invariants
-
-    .. math::
-
-        \delta^{(3a)} &= \det \phi_{,ij}, \\
-        \delta^{(3b)} &= \sum_{i < j} \left[ \frac{1}{2} \left( \phi_{,ii} \phi^{(2)}_{,jj} + \phi^{(2)}_{,ii} \phi_{,jj} \right)
-                          - \phi_{,ij} \phi^{(2)}_{,ij} \right],
-
-    and the transverse (curl) source, the antisymmetric part of the product of the two Hessians,
-
-    .. math:: T_{i} = \epsilon_{ijk} \phi_{,jl} \phi^{(2)}_{,lk},
-
-    whose displacement :math:`\Psi^{(3c)} = \nabla^{-2} T` is divergence free --- which
-    ``tests/test_lpt3.py`` checks, since it is the sharpest test of the algebra.
-
-    Returns
-    -------
-    source3a, source3b : RealMeshField
-    source3c : list of RealMeshField
-        The three components of the transverse source :math:`T`.
-    """
-    simattrs = SimAttrs(simattrs, **kwargs)
-
-    potential = compute_potential(mesh, simattrs)
-    attrs = potential.attrs
-    ndim = len(attrs.meshsize)
-    pairs = np.array([(i, j) for i in range(ndim) for j in range(i, ndim)])
-    # where each (i, j) sits in `pairs`, both orders pointing at the same component
-    index = {(i, j): n for n, (i, j) in enumerate(map(tuple, pairs))}
-    index.update({(j, i): n for (i, j), n in list(index.items())})
-
-    def get_components(potential):
-        # The six independent components of a Hessian. Unrolled, where compute_lpt2_source scans: a scan stacks what its body
-        # returns, so the six would be built, then sliced back out, twice the memory
-        hessian = _hessian(potential, gradient_order=simattrs.gradient_order)
-        return [hessian(i, j) for i, j in pairs]
-
-    components1 = get_components(potential)
-    del potential
-    hessian1 = lambda i, j: components1[index[i, j]]
-
-    # second order source and potential, from the first order Hessian we already hold
-    source2, trace = 0., 0.
-    for i in range(ndim):
-        source2 = source2 + hessian1(i, i) * trace
-        trace = trace + hessian1(i, i)
-        for j in range(i + 1, ndim):
-            source2 = source2 - hessian1(i, j)**2
-    del trace
-    potential2 = compute_potential(RealMeshField(source2, attrs=attrs), simattrs)
-    del source2
-    components2 = get_components(potential2)
-    del potential2
-    hessian2 = lambda i, j: components2[index[i, j]]
-
-    # 3a: the determinant of the first order Hessian
-    source3a = 0.
-    for i in range(ndim):
-        j, k = (i + 1) % ndim, (i + 2) % ndim
-        source3a = source3a + hessian1(0, i) * (hessian1(1, j) * hessian1(2, k) - hessian1(1, k) * hessian1(2, j))
-
-    # 3b: the mixed invariant of the two Hessians
-    source3b = 0.
-    for i in range(ndim):
-        for j in range(i + 1, ndim):
-            # the halves are those of monofonIC and DISCO-DJ, whose growth factors we use
-            source3b = source3b + 0.5 * (hessian1(i, i) * hessian2(j, j) + hessian2(i, i) * hessian1(j, j)) - hessian1(i, j) * hessian2(i, j)
-
-    # 3c: the antisymmetric part of the product of the two Hessians
-    source3c = []
-    for i in range(ndim):
-        j, k = (i + 1) % ndim, (i + 2) % ndim
-        term = 0.
-        for l in range(ndim):
-            term = term + hessian1(j, l) * hessian2(l, k) - hessian1(k, l) * hessian2(l, j)
-        source3c.append(RealMeshField(term, attrs=attrs))
-    return RealMeshField(source3a, attrs=attrs), RealMeshField(source3b, attrs=attrs), source3c
-
-
-def compute_lpt_displacements(mesh, positions, order: int=2, simattrs=None, **kwargs):
-    r"""
-    Return the first and second order LPT displacements :math:`\Psi^{(1)}, \Psi^{(2)}`, read at input positions.
-
-    Parameters
-    ----------
-    mesh : RealMeshField, ComplexMeshField
-        Linear density contrast, linearly extrapolated to :math:`a = 1`.
-    positions : jax.Array
-        Lagrangian positions.
-    order : int, default=2
-        LPT order, 1 or 2. If 1, the returned second order displacement is ``None``.
-    simattrs : SimAttrs, dict, default=None
-        Numerical scheme, see :class:`~jaxsim.SimAttrs`.
-
-    Returns
-    -------
-    psi1, psi2 : jax.Array
-        Arrays of shape ``(len(positions), ndim)``.
-    """
-    assert order in (1, 2, 3), 'LPT orders 1, 2 and 3 are implemented, got {}'.format(order)
-    simattrs = SimAttrs(simattrs, **kwargs)
-    # transform the input mesh once for all
-    if isinstance(mesh, RealMeshField):
-        mesh = mesh.r2c()
-    psi1 = compute_forces(mesh, positions, simattrs)
-    psi2 = None
-    if order >= 2:
-        # nabla . forces = -delta, while nabla . psi2 = +delta2, hence the minus sign
-        psi2 = -compute_forces(compute_lpt2_source(mesh, simattrs), positions, simattrs)
-    return psi1, psi2
-
-
 def lpt(mesh, positions=None, background=None, a: float=1., order: int=2, with_velocity: bool=True, simattrs=None, **kwargs):
     r"""
     Displace particles from their Lagrangian positions with LPT.
@@ -306,7 +137,7 @@ def lpt(mesh, positions=None, background=None, a: float=1., order: int=2, with_v
     a : float, default=1.
         Scale factor at which to evaluate the displacement.
     order : int, default=2
-        LPT order, 1 (Zel'dovich) or 2.
+        LPT order, 1 (Zel'dovich), 2 or 3.
     with_velocity : bool, default=True
         Whether to compute velocities. Skipping them saves three FFTs and one particle-sized array.
     simattrs : SimAttrs, dict, default=None
@@ -318,281 +149,98 @@ def lpt(mesh, positions=None, background=None, a: float=1., order: int=2, with_v
     positions, velocities : jax.Array
         Displaced positions, and velocities :math:`v = dx / dD_{1}` (``None`` if not requested).
     """
+    if order not in (1, 2, 3):
+        raise ValueError(f'LPT orders 1, 2 and 3 are implemented, got {order}')
     simattrs = SimAttrs(simattrs, **kwargs)
-    attrs = mesh.attrs
-    sources = compute_lpt_sources(mesh, background=background, a=a, order=order, with_velocity=with_velocity, simattrs=simattrs)
+    delta = mesh.r2c() if isinstance(mesh, RealMeshField) else mesh
+    mattrs = delta.attrs
+    # All growth factors vanish at a = 0, and so do their derivatives beyond first order: the particles stay in place, with the first order velocity.
+    # The higher orders, by far the most expensive part, are then not computed. The value of a is unknown if it is traced
+    at_rest = not isinstance(a, jax.core.Tracer) and float(a) == 0.
+    if at_rest: order = 1
+
+    # Sources S of the displacements -grad nabla^-2 S beyond first order: (order of the growth factor, sign, source)
+    sources, curl = [], None
+    if order >= 2:
+        potential = compute_potential(delta, simattrs)
+        components = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]  # the independent components of a symmetric tensor
+
+        def get_hessian(potential, axis1, axis2):
+            return potential.apply(kernels.hessian(mattrs, axis1, axis2, order=simattrs.gradient_order)).c2r().value
+
+    if order == 2:
+
+        def accumulate(carry, pair):
+            # The products of diagonal terms, phi_11 phi_00 + phi_22 (phi_00 + phi_11), minus the squared off-diagonal ones
+            source, trace = carry
+            component, diagonal = get_hessian(potential, *pair), pair[0] == pair[1]
+            return (source + jnp.where(diagonal, component * trace, -component**2), trace + jnp.where(diagonal, component, 0.)), None
+
+        # A scan holds a single component of the Hessian at a time. The carry is built through jaxpower, so that it is sharded as the Hessian is
+        zero = mattrs.create(kind='real', fill=0.).value
+        source2 = jax.lax.scan(accumulate, (zero, zero), xs=np.array(components))[0][0]
+        sources.append((2, -1., RealMeshField(source2, attrs=mattrs).r2c()))
+        del potential, zero, source2
+
+    if order == 3:
+        # Here the six components of the Hessian of the potential, then of that of the second order potential, are all needed at once
+        hessian1, hessian2 = {}, {}
+        for axis1, axis2 in components:
+            hessian1[axis1, axis2] = hessian1[axis2, axis1] = get_hessian(potential, axis1, axis2)
+        pairs = [(0, 1), (0, 2), (1, 2)]
+        source2 = sum(hessian1[i, i] * hessian1[j, j] - hessian1[i, j]**2 for i, j in pairs)
+        source2 = RealMeshField(source2, attrs=mattrs).r2c()
+        potential = compute_potential(source2, simattrs)
+        for axis1, axis2 in components:
+            hessian2[axis1, axis2] = hessian2[axis2, axis1] = get_hessian(potential, axis1, axis2)
+        del potential
+        cyclic = [(0, 1, 2), (1, 2, 0), (2, 0, 1)]
+        # 3a is the determinant of the first Hessian, 3b the mixed invariant of the two. The factor 1/2 is that of monofonIC and DISCO-DJ,
+        # whose growth factors are used
+        source3a = sum(hessian1[0, i] * (hessian1[1, j] * hessian1[2, k] - hessian1[1, k] * hessian1[2, j]) for i, j, k in cyclic)
+        source3b = sum(0.5 * (hessian1[i, i] * hessian2[j, j] + hessian2[i, i] * hessian1[j, j]) - hessian1[i, j] * hessian2[i, j] for i, j in pairs)
+        # 3c is transverse: its displacement is the curl of the vector potential nabla^-2 T, with T the antisymmetric part of the product of the two Hessians
+        vector = [sum(hessian1[j, axis] * hessian2[axis, k] - hessian1[k, axis] * hessian2[axis, j] for axis in range(3)) for i, j, k in cyclic]
+        del hessian1, hessian2
+        # The third order enters with the opposite sign to the second order, as the recursion alternates
+        sources += [(2, -1., source2), ('3a', 1., RealMeshField(source3a, attrs=mattrs).r2c()), ('3b', 1., RealMeshField(source3b, attrs=mattrs).r2c())]
+        del source2, source3a, source3b
+        invlaplace = kernels.invlaplace(mattrs, order=simattrs.laplace_order)
+        vector = [RealMeshField(value, attrs=mattrs).r2c().apply(invlaplace) for value in vector]
+        gradients = [kernels.gradient(mattrs, axis, order=simattrs.gradient_order) for axis in range(3)]
+        curl = [(vector[j].apply(gradients[k]) - vector[k].apply(gradients[j])).c2r() for i, j, k in cyclic]
+        del vector
+
+    # Sources of the displacement and of the velocity. The growth factors are computed in double precision, and would promote the meshes
+    redshift = 1. / jnp.asarray(a) - 1.  # infinite at a = 0
+    displacement = None if at_rest else jnp.asarray(background.growth_factor(redshift), dtype=mattrs.rdtype) * delta
+    velocity = delta if with_velocity else None
+    for label, sign, source in sources:
+        displacement = displacement + jnp.asarray(sign * background.growth_factor(redshift, order=label), dtype=mattrs.rdtype) * source
+        if with_velocity:
+            velocity = velocity + jnp.asarray(sign * background.dgrowth_dgrowth(redshift, order=label), dtype=mattrs.rdtype) * source
+    del delta, sources
+
     if positions is None:  # created after the sources: it is the largest array around
-        positions = generate_grid_positions(attrs)
-    return _displace(sources, positions, with_velocity=with_velocity, simattrs=simattrs)
-
-
-def _displace(sources, positions, with_velocity: bool=True, simattrs=None):
-    """
-    Displace input positions by the forces of input sources, one component at a time.
-
-    Forces are read at the *input* positions, so the displacement is only applied once all
-    components have been read. A ``None`` displacement source leaves positions untouched
-    (which is the case of initial conditions at :math:`D_{1} = 0`).
-
-    Returns
-    -------
-    positions : jax.Array
-    velocities : jax.Array
-        ``None`` without ``with_velocity``.
-    """
+        positions = generate_grid_positions(mattrs)
     # Not jitted here: on one device a jit saves one particle array (in-place updates), but sharded it costs more
     # (7.57 against 7.01 GB a device at 512^3 over four GPUs), and sharded is where memory binds
-    displacement_source, velocity_source = sources[:2]
-    # third order carries a transverse displacement, which is a vector field rather than the gradient
-    # of a potential: it is read component by component and added to what the sources give
-    transverse = sources[2] if len(sources) > 2 else (None, None)
-    iters = []
-    if displacement_source is not None:
-        iters.append(iter_forces(displacement_source, positions, simattrs))
-    if with_velocity and velocity_source is not None:
-        iters.append(iter_forces(velocity_source, positions, simattrs))
-    ndim = positions.shape[-1]
-    displacements, velocities = [], None
-    read = lambda mesh: utils.read(mesh, positions, resampler=simattrs.resampler, halo_add=simattrs.halo_add)
-    for axis in range(ndim):
-        if displacement_source is not None:
-            value = next(iters[0])
-            if transverse[0] is not None:
-                value = value + read(transverse[0][axis])
-            displacements.append(value)
-        if len(iters) == 2 or displacement_source is None and iters:
-            if velocities is None:
-                velocities = jnp.zeros_like(positions)
-            value = next(iters[-1])
-            if transverse[1] is not None:
-                value = value + read(transverse[1][axis])
-            velocities = velocities.at[..., axis].set(value)
-    for axis, displacement in enumerate(displacements):
-        # the reads are done: positions can be updated in place
-        positions = positions.at[..., axis].add(displacement)
-    return positions, velocities
 
+    def iter_displacements(source, growth_function):
+        # The components -grad nabla^-2 S at the Lagrangian positions, one at a time, plus those of the transverse displacement
+        for axis, value in enumerate(iter_forces(source, positions, simattrs)):
+            if curl is not None:
+                transverse = utils.read(curl[axis], positions, resampler=simattrs.resampler, halo_add=simattrs.halo_add)
+                value = value - jnp.asarray(growth_function(redshift, order='3c'), dtype=mattrs.rdtype) * transverse
+            yield value
 
-def _vanishes(value):
-    """Return whether a growth factor is exactly zero, so that what it multiplies need not be computed (``False`` if traced)."""
-    try:
-        return bool(np.all(np.asarray(value) == 0.))
-    except Exception:
-        return False
-
-
-def compute_lpt_sources(mesh, background=None, a: float=1., order: int=2, with_velocity: bool=True, simattrs=None, **kwargs):
-    r"""
-    Return the LPT displacement and velocity sources.
-
-    All displacements read :math:`\Psi = -\nabla \nabla^{-2} S`; for LPT the source is
-    :math:`S = D_{1} \delta_\mathrm{L} - D_{2} \delta^{(2)}`, and the velocity
-    :math:`v = dx / dD_{1}` derives from :math:`dS / dD_{1}`.
-
-    Parameters
-    ----------
-    mesh : RealMeshField, ComplexMeshField
-        Linear density contrast, linearly extrapolated to :math:`a = 1`.
-    background : Background
-        Background cosmology.
-    a : float, default=1.
-        Scale factor.
-    order : int, default=2
-        LPT order, 1 (Zel'dovich), 2 or 3.
-    with_velocity : bool, default=True
-        Whether to return the velocity source.
-    simattrs : SimAttrs, dict, default=None
-        Numerical scheme, see :class:`~jaxsim.SimAttrs`. Keyword arguments update it.
-
-    Returns
-    -------
-    displacement, velocity : ComplexMeshField
-        ``None`` where they vanish (the displacement at :math:`D_{1} = 0`, the velocity without ``with_velocity``).
-    transverse : tuple
-        At third order only, the transverse displacement and velocity, lists of one RealMeshField per axis.
-    """
-    assert order in (1, 2, 3), 'LPT orders 1, 2 and 3 are implemented, got {}'.format(order)
-    simattrs = SimAttrs(simattrs, **kwargs)
-    delta = mesh.r2c() if isinstance(mesh, RealMeshField) else mesh
-    # growth factors are computed in double precision: cast them, else the mesh would be promoted
-    rdtype = delta.attrs.rdtype
-    z = _redshift(a)
-    growth1 = background.growth_factor(z)
-    # at D1 = 0 the displacement vanishes identically: return no source at all rather than a mesh of
-    # zeros, which the caller would only read and discard. The velocity is delta itself, not a copy.
-    displacement = None if _vanishes(growth1) else jnp.asarray(growth1, dtype=rdtype) * delta
-    velocity = delta if with_velocity else None
-    transverse = None
-    if order >= 3:
-        # the two longitudinal invariants join the scalar source; the transverse one is a vector and
-        # cannot, so it is carried alongside and added to the displacement directly
-        source3a, source3b, source3c = compute_lpt3_sources(delta, simattrs)
-        growth3 = [background.growth_factor(z, order='3' + kind) for kind in 'abc']
-        dgrowth3 = [background.dgrowth_dgrowth(z, order='3' + kind) for kind in 'abc']
-        # the third order block enters with the opposite sign to the second order one, as the
-        # recursion alternates; measured against a converged particle mesh, see tests/fit_lpt3.py in jax-sim-dev
-        for isource, source in enumerate([source3a, source3b]):
-            source = source.r2c()
-            displacement = (displacement if displacement is not None else 0.) + jnp.asarray(growth3[isource], dtype=rdtype) * source
-            if with_velocity:
-                velocity = velocity + jnp.asarray(dgrowth3[isource], dtype=rdtype) * source
-        cellsize = delta.attrs.cellsize
-        laplace = kernels.invlaplace(order=simattrs.laplace_order, cellsize=cellsize)
-        # the transverse displacement is the curl of the vector potential A = inverse-laplacian T,
-        # as in monofonIC and DISCO-DJ --- not A itself, which is not even transverse
-        vector = [source.r2c().apply(laplace) for source in source3c]
-        gradient = lambda mesh, axis: mesh.apply(kernels.gradient(axis, order=simattrs.gradient_order, cellsize=cellsize))
-        ndim = len(vector)
-        curl = []
-        for i in range(ndim):
-            j, k = (i + 1) % ndim, (i + 2) % ndim
-            curl.append((gradient(vector[j], k) - gradient(vector[k], j)).c2r())
-        del vector
-        transverse = ([-jnp.asarray(growth3[2], dtype=rdtype) * mesh for mesh in curl],
-                      [-jnp.asarray(dgrowth3[2], dtype=rdtype) * mesh for mesh in curl] if with_velocity else None)
-        del source3a, source3b, source3c, curl
-    if order >= 2:
-        growth2, dgrowth2 = background.growth_factor(z, order=2), background.dgrowth_dgrowth(z, order=2)
-        # at D1 = 0 both vanish (D2 goes as D1^2), so the second order source would be multiplied by
-        # zero --- and it is by far the most expensive piece of the setup, six Hessian components at
-        # once. This is the default of :func:`~jaxsim.nbody.nbody`, whose solvers start at D1 = 0.
-        if not (_vanishes(growth2) and (not with_velocity or _vanishes(dgrowth2))):
-            source2 = compute_lpt2_source(delta, simattrs).r2c()
-            term = jnp.asarray(growth2, dtype=rdtype) * source2
-            displacement = -term if displacement is None else displacement - term
-            if with_velocity:
-                velocity = velocity - jnp.asarray(dgrowth2, dtype=rdtype) * source2
-    return (displacement, velocity) if transverse is None else (displacement, velocity, transverse)
-
-
-def compute_sc_delta(delta, derivative: bool=False, regularize=True):
-    r"""
-    Return the spherical collapse source :math:`\delta_\mathrm{SC} = -\nabla \cdot \Psi_\mathrm{SC}`,
-    or its derivative with respect to the linear density :math:`\delta_\mathrm{L}`.
-
-    The divergence of the spherical collapse displacement is
-    :math:`\nabla \cdot \Psi_\mathrm{SC} = 3 \left( \sqrt{1 - \frac{2}{3} \delta_\mathrm{L}} - 1 \right)`
-    (`Bernardeau 1994 <https://arxiv.org/abs/astro-ph/9311066>`_, `Mohayaee et al. 2006
-    <https://arxiv.org/abs/astro-ph/0501217>`_), which is :math:`-\delta_\mathrm{L}` at linear order.
-    It saturates at collapse, :math:`\delta_\mathrm{L} = 3/2`, beyond which the source is held at 3.
-
-    Parameters
-    ----------
-    delta : RealMeshField
-        Linear density contrast :math:`\delta_\mathrm{L}`, at the requested time.
-    derivative : bool, default=False
-        If ``True``, return the derivative with respect to :math:`\delta_\mathrm{L}`,
-        :math:`(1 - \frac{2}{3} \delta_\mathrm{L})^{-1/2}`.
-    regularize : bool, float, default=True
-        MUSCLE-like regularization: cells whose *smoothed* linear density is above the collapse
-        threshold are held at the collapsed value, which avoids isolated spurious cells.
-        Provide the smoothing radius, or ``True`` for twice the cell size.
-
-    Returns
-    -------
-    mesh : RealMeshField
-    """
-    argument = 1. - 2. / 3. * delta.value
-    collapsed = argument <= 0.
-    root = jnp.sqrt(jnp.where(collapsed, 1., argument))
-    if regularize:  # cells that have collapsed once smoothed are collapsed as well
-        radius = 2. * delta.attrs.cellsize.min() if regularize is True else regularize
-        smoothed = delta.r2c().apply(kernels.gaussian(radius=radius, cellsize=delta.attrs.cellsize)).c2r()
-        collapsed = collapsed | (1. - 2. / 3. * smoothed.value <= 0.)
-    if derivative:
-        return delta.clone(value=jnp.where(collapsed, 0., 1. / root))
-    return delta.clone(value=jnp.where(collapsed, 3., 3. * (1. - root)))
-
-
-def compute_alpt_sources(mesh, background=None, a: float=1., order: int=2, smoothing: float=4., regularize=True, with_velocity: bool=True, simattrs=None, **kwargs):
-    r"""
-    Return the ALPT displacement and velocity sources.
-
-    The ALPT displacement is the large-scale 2LPT displacement stitched to the small-scale
-    spherical collapse one, `Kitaura & He\ss{} 2013 <https://arxiv.org/abs/1212.3514>`_,
-
-    .. math:: \Psi_\mathrm{ALPT} = K_\mathrm{G} \ast \Psi_\mathrm{2LPT} + (1 - K_\mathrm{G}) \ast \Psi_\mathrm{SC},
-
-    with :math:`K_\mathrm{G}` a Gaussian filter of radius ``smoothing``. All displacements being
-    :math:`\Psi = -\nabla \nabla^{-2} S` for some source :math:`S`, and the filter diagonal in Fourier
-    space, the stitching is applied to the sources, see :func:`compute_lpt_sources` and :func:`compute_sc_delta`.
-
-    Parameters
-    ----------
-    mesh : RealMeshField, ComplexMeshField
-        Linear density contrast, linearly extrapolated to :math:`a = 1`.
-    background : Background
-        Background cosmology.
-    a : float, default=1.
-        Scale factor.
-    order : int, default=2
-        LPT order of the large-scale displacement, 1 (Zel'dovich) or 2.
-    smoothing : float, default=4.
-        Gaussian smoothing radius in :math:`\mathrm{Mpc}/h`, above which 2LPT is used,
-        and below which spherical collapse is.
-    regularize : bool, float, default=True
-        Regularization of the spherical collapse source, see :func:`compute_sc_delta`.
-    with_velocity : bool, default=True
-        Whether to return the velocity source.
-    simattrs : SimAttrs, dict, default=None
-        Numerical scheme, see :class:`~jaxsim.SimAttrs`. Keyword arguments update it.
-
-    Returns
-    -------
-    displacement, velocity : ComplexMeshField
-        Sources of the displacement and of its derivative with respect to :math:`D_{1}`.
-    """
-    simattrs = SimAttrs(simattrs, **kwargs)
-    delta = mesh.r2c() if isinstance(mesh, RealMeshField) else mesh
-    lpt_sources = compute_lpt_sources(delta, background=background, a=a, order=order, with_velocity=with_velocity, simattrs=simattrs)
-
-    growth1 = jnp.asarray(background.growth_factor(_redshift(a)), dtype=delta.attrs.rdtype)
-    delta = delta.c2r()  # linear density at a = 1, in real space
-    sc_displacement = compute_sc_delta(growth1 * delta, regularize=regularize).r2c()
-    sc_velocity = None
+    displacements = [] if at_rest else list(iter_displacements(displacement, background.growth_factor))
+    del displacement
+    velocities = None
     if with_velocity:
-        # d delta_SC / d D1 = (d delta_SC / d delta_L) delta_L(a = 1)
-        sc_velocity = (compute_sc_delta(growth1 * delta, derivative=True, regularize=regularize) * delta).r2c()
-
-    kernel = kernels.gaussian(radius=smoothing, cellsize=delta.attrs.cellsize)
-    stitch = lambda large, small: None if large is None else large.apply(kernel) + small - small.apply(kernel)
-    return tuple(stitch(large, small) for large, small in zip(lpt_sources, [sc_displacement, sc_velocity]))
-
-
-def alpt(mesh, positions=None, background=None, a: float=1., order: int=2, smoothing: float=4., regularize=True, with_velocity: bool=True, simattrs=None, **kwargs):
-    r"""
-    Displace particles from their Lagrangian positions with augmented LPT.
-
-    Parameters
-    ----------
-    mesh : RealMeshField, ComplexMeshField
-        Linear density contrast, linearly extrapolated to :math:`a = 1`.
-    positions : jax.Array, default=None
-        Lagrangian positions. Defaults to the regular grid of the mesh.
-    background : Background
-        Background cosmology.
-    a : float, default=1.
-        Scale factor at which to evaluate the displacement.
-    order : int, default=2
-        LPT order of the large-scale displacement, 1 (Zel'dovich) or 2.
-    smoothing : float, default=4.
-        Gaussian smoothing radius in :math:`\mathrm{Mpc}/h`, see :func:`compute_alpt_sources`.
-    regularize : bool, float, default=True
-        Regularization of the spherical collapse source, see :func:`compute_sc_delta`.
-    with_velocity : bool, default=True
-        Whether to compute velocities. Skipping them saves three FFTs and one particle-sized array.
-    simattrs : SimAttrs, dict, default=None
-        Numerical scheme, see :class:`~jaxsim.SimAttrs`. Keyword arguments update it.
-
-    Returns
-    -------
-    positions, velocities : jax.Array
-        Displaced positions, and velocities :math:`v = dx / dD_{1}` (``None`` if not requested).
-    """
-    simattrs = SimAttrs(simattrs, **kwargs)
-    attrs = mesh.attrs
-    sources = compute_alpt_sources(mesh, background=background, a=a, order=order, smoothing=smoothing,
-                                   regularize=regularize, with_velocity=with_velocity, simattrs=simattrs)
-    if positions is None:  # created after the sources: it is the largest array around
-        positions = generate_grid_positions(attrs)
-    return _displace(sources, positions, with_velocity=with_velocity, simattrs=simattrs)
+        velocities = jnp.zeros_like(positions)
+        for axis, value in enumerate(iter_displacements(velocity, background.dgrowth_dgrowth)):
+            velocities = velocities.at[..., axis].set(value)
+    for axis, value in enumerate(displacements):  # the positions are not read any more, and can be updated in place
+        positions = positions.at[..., axis].add(value)
+    return positions, velocities

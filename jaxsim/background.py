@@ -10,7 +10,7 @@ import numpy as np
 import jax
 from jax import numpy as jnp
 
-from cosmoprimo.cosmology import DefaultBackground
+from cosmoprimo.cosmology import DefaultBackground, _GROWTH_ZMAX
 from cosmoprimo.jax import odeint
 
 
@@ -40,7 +40,7 @@ class Background(DefaultBackground):
 
     The growth factors of all orders are reached through a single ``order`` keyword, 1, 2, or one of
     ``'3a'``, ``'3b'``, ``'3c'`` --- third order has three of them, multiplying the three displacement
-    fields of :func:`~jaxsim.lpt.compute_lpt3_sources`. Deep in matter domination they go as
+    fields of :mod:`~jaxsim.lpt`. Deep in matter domination they go as
     :math:`D_{1}^{n}`, with the Einstein-de Sitter coefficients :data:`ORDER_EDS`.
 
     Every order, the first included, is the solution of the same ODE system: exactly what the ``class`` engine gives,
@@ -72,7 +72,7 @@ class Background(DefaultBackground):
 
     def _growth_tables(self, mass=None):
         r"""
-        Solve for the growth factors of every order, on cosmoprimo's own grid and with its own solver.
+        Solve for the growth factors of every order, from the redshift where cosmoprimo starts its own :math:`D_{1}`.
 
         The first order equation is :math:`D^{\prime\prime} = f_{2} D + f_{1} D^{\prime}`, with
         :math:`^{\prime} = d / d \ln a`, :math:`f_{1} = -\nu` and :math:`f_{2} = \frac{3}{2} \Omega`;
@@ -127,7 +127,9 @@ class Background(DefaultBackground):
                                    *grow(D3b, dD3b, -20. / 3. * coefficient2 * D1 * D2),
                                    *grow(D3c, dD3c, 2. * coefficient2 * D1 * D2)])
 
-        eta = np.linspace(-6., 0., 512)
+        # The first node must be that of DefaultBackground.growth_factor: both impose D = D' = a there, which radiation makes slightly wrong,
+        # so that different starts give different D1 (0.8% at z = 402 between starts at z = 402 and 500)
+        eta = np.linspace(-np.log(1. + _GROWTH_ZMAX) - 1e-6, 0., 512)
         a0 = np.exp(eta[0])
         # In matter domination D_n = c_n a^n, hence dD_n / dln a = n D_n
         y0 = []
@@ -227,7 +229,7 @@ def _at_infinite_redshift(z, fun, limit):
 
 
 def _clip_to_table(z, ztable):
-    r"""Clip a redshift to the first node of the growth grid, :math:`a = e^{-6}` (:math:`z = 402`)."""
+    r"""Clip a redshift to the first node of the growth grid, the highest redshift of cosmoprimo's growth factor (:math:`z = 500`)."""
     # The grid starts deep enough in matter domination for the Einstein-de Sitter initial condition D_n = c_n a^n to hold,
     # and earlier radiation would make that initial condition wrong. Below the first node every growth factor is therefore
     # continued by the power law it was started with, which _interp_scaled does for the higher orders by clamping.

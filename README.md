@@ -12,15 +12,15 @@ many.
 | Module | Role |
 |---|---|
 | `jaxsim.background` | `Background`, a [cosmoprimo](https://github.com/cosmodesi/cosmoprimo) `DefaultBackground` extended with the growth factors of second and third order, integrated on its very grid with its very solver |
-| `jaxsim.lpt` | Lagrangian perturbation theory to first (Zel'dovich), second and third order, augmented LPT (2LPT stitched to spherical collapse), and the mesh force |
+| `jaxsim.lpt` | Lagrangian perturbation theory to first (Zel'dovich), second and third order, and the mesh force |
 | `jaxsim.nbody` | particle-mesh solvers stepped in growth time: `bullfrog` and `fastpm`, optionally P3M |
 | `jaxsim.pp` | short-range particle-particle force of a P3M split, summed on the GPU (CUDA) |
-| `jaxsim.resample` | painting and reading on the GPU (CUDA), the particle-mesh force of `backend='cuda'` |
+| `jaxsim.resample` | painting and reading on the GPU with jaxpower's CUDA kernels (cell-sorted runs, several meshes at once, read and kick in place), the particle-mesh force of `backend='cuda'` |
 | `jaxsim.distributed` | particle-mesh (and P3M) runs over many GPUs and nodes: pencil FFT, Lagrangian decomposition |
 | `jaxsim.pyramid` | multi-scale force: long range on a coarser mesh, short range solved on each device, so that a sharded run needs no global transform |
 | `jaxsim.ic` | Gaussian initial conditions, drawn directly in Fourier space |
 | `jaxsim.lensing` | full-sky convergence maps, accumulated shell by shell as a simulation steps |
-| `jaxsim.kernels` | Fourier-space kernels (gradient, Hessian, Laplace, inverse Laplace, smoothing), spectral or finite-difference (order 2 or 4) |
+| `jaxsim.kernels` | Fourier-space kernels (gradient, Hessian, Laplace, inverse Laplace, smoothing), spectral or finite-difference (order 2 or 4), e.g. `mesh.apply(kernels.gradient(mesh.attrs, axis=0))` |
 | `jaxsim.utils` | particle grids, painting and reading, redshift-space distortions, peculiar velocities |
 
 `unravel_grid(mattrs, positions)` takes a per-particle array back to the Lagrangian grid its
@@ -44,7 +44,7 @@ config.update('jax_enable_x64', True)
 
 from cosmoprimo.fiducial import DESI
 from jaxpower import MeshAttrs, BinMesh2SpectrumPoles, compute_mesh2_spectrum
-from jaxsim import Background, SimAttrs, generate_gaussian_mesh, lpt, alpt, nbody, paint
+from jaxsim import Background, SimAttrs, generate_gaussian_mesh, lpt, nbody, paint
 
 # Linear power spectrum at a = 1
 fiducial = DESI()
@@ -57,8 +57,6 @@ background = Background(fiducial, mass='cb')
 
 # 2LPT at z = 1
 positions, velocities = lpt(mesh, background=background, a=0.5, order=2)
-# ALPT: 2LPT on large scales, spherical collapse below the smoothing radius
-positions, velocities = alpt(mesh, background=background, a=0.5, order=2, smoothing=4.)
 # 5-step BullFrog simulation down to z = 1, from Zel'dovich initial conditions at a = 0
 positions, velocities = nbody(mesh, background=background, a=0.5, nsteps=5, solver='bullfrog')
 # Several snapshots, sharing 9 steps
@@ -144,8 +142,8 @@ positions, _ = nbody(state, background=background, a=1., a_init=0.05, nsteps=20,
 ```
 
 `fastpm` must be started at `a_init > 0`, where the growth factors are those of the initial
-conditions; `bullfrog` starts at `a_init = 0`, where they vanish. Below `a = exp(-6)` (`z = 402`),
-where the growth ODE is integrated from, every order is continued as its matter domination power
+conditions; `bullfrog` starts at `a_init = 0`, where they vanish. Below `a = 1 / 501` (`z = 500`),
+where the growth ODE is integrated from, as cosmoprimo's, every order is continued as its matter domination power
 law `D_n ~ a^n` --- so an early start is fine, and no longer silently `nan`.
 
 ## Lagrangian perturbation theory
@@ -160,14 +158,6 @@ the inverse Laplacian of the antisymmetric part of their product, as in
 [monofonIC](https://github.com/cosmo-sims/monofonIC) and
 [DISCO-DJ](https://github.com/cosmo-sims/DISCO-DJ). Deep in matter domination the coefficients tend
 to `-3/7`, `-1/3`, `10/21`, `-1/7`; `Background` solves them for the actual expansion history.
-
-`alpt` stitches the 2LPT displacement to the spherical collapse one below a Gaussian smoothing radius
-([Kitaura & Heß 2013](https://arxiv.org/abs/1212.3514)):
-`Psi_ALPT = K_G * Psi_2LPT + (1 - K_G) * Psi_SC`, with
-`div Psi_SC = 3 (sqrt(1 - 2 delta_L / 3) - 1)`, held at its collapsed value above `delta_L = 3/2`
-(with the MUSCLE-like regularization of cells that collapse once smoothed).
-Since every displacement is `Psi = -grad inv-laplacian S`, the stitching applies to the sources,
-which costs three FFTs on top of 2LPT.
 
 ## Initial conditions
 
@@ -188,16 +178,19 @@ global solve to `1 - T < 1e-5` and `1 - r < 1e-8` below half the Nyquist frequen
 
 ## Lensing
 
-`ConvergenceMap` accumulates a full-sky HEALPix map shell by shell, as `nbody` steps, through its
-`callback`:
+`compute_convergence` returns the full-sky HEALPix map of one shell of the light cone. The map up to the source plane is the
+sum of those of the shells that the steps of `nbody` sweep, given by its `callback`:
 
 ```python
-from jaxsim import ConvergenceMap, nbody
+from jaxsim import compute_convergence, nbody
 
-kappa = ConvergenceMap(nside=1024, background=background, z_source=0.35,
-                       boxsize=2000., nparticles=576**3)
-nbody(mesh, background=background, a=1., nsteps=20, scan=False,
-      callback=lambda positions, z_start, z_end: kappa.accumulate(positions, z_start, z_end))
+shells = []
+
+def callback(positions, *zrange):
+    shells.append(compute_convergence(positions, zrange, zsource=0.35, background=background, boxsize=2000., nside=1024))
+
+nbody(mesh, background=background, a=1., nsteps=20, scan=False, callback=callback)
+convergence = sum(shells)
 ```
 
 Each step contributes the particles whose comoving distance falls in the shell it swept, under the
@@ -214,7 +207,7 @@ single precision, and the gather buffers of a painting are as large again. The k
   moved out of their slab.
 - `scan=False` in `nbody`: the steps run in a Python loop of jitted calls with the state donated,
   so the particle arrays are held once rather than twice; forward-only, and required by `callback`.
-- `with_velocity=False` in `lpt` / `alpt`: skips three FFTs and one particle-sized array.
+- `with_velocity=False` in `lpt`: skips three FFTs and one particle-sized array.
 - `mattrs` in the scheme: solve the force on a coarser (or finer) mesh than the particle grid,
   `SimAttrs(mattrs=mesh.attrs.clone(meshsize=...))`.
 
@@ -222,7 +215,7 @@ Positions are updated one component at a time. The particle-mesh step donates it
 particle array is never duplicated there; the LPT displacement is deliberately *not* jitted on its
 own, which costs one particle array on a single device (61.6 GB against 58.0 for 2LPT at 768³) and
 saves more than that sharded, where memory actually binds (23.1 GB a device against 26.7 at 768³
-over four). On one 80 GB A100 this runs 2LPT and ALPT with 1152³ particles and BullFrog with
+over four). On one 80 GB A100 this runs 2LPT with 1152³ particles and BullFrog with
 864³ --- measured before that change, and due a re-check. Third order is the greedy one --- it holds a dozen mesh-sized arrays at once, since its
 sources need both Hessians together --- and at 864³ it needs several devices: four of them run it
 in 12 s.
@@ -245,12 +238,13 @@ Hence the defaults of `nbody`: `resampler='tsc'`, `compensate=True`.
 
 ## GPU kernels and P3M
 
-`SimAttrs(backend='cuda')` paints and reads with the CUDA kernels of `jaxsim.resample` (one device,
-forward only, spectral or finite-difference gradient): the same force as jaxpower's to round-off, and
-with `scan=False` `nbody` keeps the particles sorted by cell, re-sorted every `sort_every` steps, so
-that painting sums runs of particles in registers before its atomic adds and the force is read and
-kicked into the velocities in place. 576³ particles, 40 steps on one A100: 19.4 s with jaxpower's
-paint / read, 4.9 s here. `low_memory=True` solves one force component at a time (54 bytes a
+Painting and reading are jaxpower's CUDA kernels on the GPU (`jaxpower.resamplers`, `backend='auto'`, when
+jaxpower is built with its extension), with either backend. `SimAttrs(backend='cuda')` drives them through
+`jaxsim.resample` (one device, forward only, spectral or finite-difference gradient): the same force as
+jaxpower's to round-off, and with `scan=False` `nbody` keeps the particles sorted by cell, re-sorted every
+`sort_every` steps, so that painting sums runs of particles in registers before its atomic adds and the
+force is read and kicked into the velocities in place. 576³ particles, 40 steps on one A100: 19.4 s with
+jaxpower's JAX paint / read (`backend='jax'` of `jaxpower.resamplers`), 4.9 s here. `low_memory=True` solves one force component at a time (54 bytes a
 particle over a run: 1024³ fits one 80 GB A100).
 
 `SimAttrs(pp=True)` (or `pp=PPAttrs(...)`) turns the run into a P3M one: the mesh keeps the force
@@ -267,9 +261,9 @@ simattrs = SimAttrs(mattrs=mesh.attrs, resampler='tsc', compensate=True, backend
 positions, velocities = nbody(mesh, background=background, a=[0.4, 0.667], nsteps=[10, 30], scan=False, simattrs=simattrs)[-1]
 ```
 
-The kernels in `csrc/` form the compiled extension `jaxsim._cuda`, which registers them with JAX
-on import. `pip install .` builds it (scikit-build-core, pybind11) when a CUDA compiler is found,
-and installs jaxsim without it otherwise. For a working copy on `PYTHONPATH`, build it in place,
+The pair-force kernel in `csrc/` forms the compiled extension `jaxsim._cuda`, which registers it with JAX
+on import (the painting and reading kernels are jaxpower's, in `jaxpower._cuda`). `pip install .` builds it
+(scikit-build-core, pybind11) when a CUDA compiler is found, and installs jaxsim without it otherwise. For a working copy on `PYTHONPATH`, build it in place,
 on a GPU node:
 
 ```bash
@@ -278,16 +272,32 @@ cmake -S . -B build -DCMAKE_CXX_COMPILER=g++ -DPython_EXECUTABLE=$(which python)
 ```
 
 `jaxsim.distributed` runs the particle mesh over `P_x x P_y` GPUs, one process per GPU: particles
-never leave the device they were born on (a halo of `halo` cells absorbs their drift, checked every
-step), halos are exchanged with `ppermute`, and the Hermitian pencil transform is written with
-`all_to_all`. `Layout(levels=2)` solves the long range on a 4x coarser mesh and the short range
-locally (22% off a step across nodes; slower within one node), `Layout(pp=True)` adds the pair sum
-with ghost particles from the neighbouring devices. 2304³ particles on 16 A100 (4 nodes): 1.09 s a
-step with `levels=2`, 1.24 s without. Across nodes NCCL must go through the Slingshot libfabric
+never leave the device they were born on (a halo of `halo_add` cells absorbs their drift, checked every
+step), and the density is a sharded jaxpower mesh, with jaxpower's pencil transform and halo
+exchange. The scheme is the same `SimAttrs` as on one device, the particles come back in the same flat arrays
+(`unravel_grid` puts them on the Lagrangian grid), and `jaxpower.save` writes them in parallel:
+
+```python
+from jaxpower import MeshAttrs, create_sharding_mesh, save
+from jaxsim import distributed, unravel_grid
+
+mattrs = MeshAttrs(meshsize=density.shape, boxsize=1000., dtype='f4')  # density: numpy array, memory-mapped
+sharding_mesh = create_sharding_mesh((1, 4))  # slabs, the fastest on one node; e.g. (4, 4) on four
+mesh = distributed.distribute_mesh(density, mattrs, sharding_mesh)
+positions, velocities = distributed.nbody(mesh, sharding_mesh, background, a=0.5, nsteps=20)
+with sharding_mesh:
+    save('positions.h5', {'positions': unravel_grid(mattrs, positions)}, attrs=mattrs.__getstate__())
+```
+
+`pyramid=2` solves the long range on a 4x coarser mesh and the short range
+locally (22% off a step across nodes; slower within one node), `pp=True` adds the pair sum
+with ghost particles from the neighbouring devices. 1152³ particles on 4 A100 (1 node): 0.36 s a step in slabs, 0.43 s on
+2 x 2 devices, 52 bytes a particle; writing positions and velocities (37 GB) takes 28 s. 2304³ particles on 16 A100 (4 nodes): 1.09 s a
+step with `pyramid=2`, 1.24 s without (measured in November 2026, before the transforms moved to jaxpower). Across nodes NCCL must go through the Slingshot libfabric
 plugin, and XLA's latency hiding scheduler must be on
 (`XLA_FLAGS=--xla_gpu_enable_latency_hiding_scheduler=true`): over TCP sockets a step is 14x slower.
 `scripts/run_distributed.py` runs such a simulation from AbacusSummit initial conditions (its
-docstring gives the Perlmutter commands) and writes the particles in the order of the Lagrangian grid.
+docstring gives the Perlmutter commands) and writes one `.h5` file per output, the particles on the Lagrangian grid.
 
 What was measured and dropped is kept in the `jax-sim-dev` working copy: shared-memory tiled paints,
 tiled / float4 / Newton's-third-law pair kernels, chunked or bfloat16 transposes, single-level mesh
@@ -376,7 +386,7 @@ git clone https://github.com/rainwoodman/fastpm-python.git
 
 ```bash
 python tests/test_background.py   # growth factors, on top of cosmoprimo's background
-python tests/test_lpt.py          # Zel'dovich and second order, augmented LPT, RSD
+python tests/test_lpt.py          # Zel'dovich and second order, RSD
 python tests/test_lpt3.py         # third order, against a converged particle mesh
 python tests/test_nbody.py        # the solvers, and that one BullFrog step is 2LPT
 python tests/test_ic.py           # initial conditions drawn directly in Fourier space

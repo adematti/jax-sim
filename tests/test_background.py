@@ -106,11 +106,11 @@ def test_distance():
 
 
 def test_early_start():
-    """Below the first node of the grid, a = exp(-6), every order continues as its power law."""
+    """Below the first node of the grid, a = 1 / 501, every order continues as its power law."""
     background = Background(make_cosmology(), mass='m')
     amin = float(1. / (1. + background._growth_tables()[0][0]))
     print('growth grid starts at a = {:.6f} (z = {:.1f})'.format(amin, 1. / amin - 1.))
-    a = np.array([1e-3, 2e-3, amin])
+    a = np.array([1e-3, 1.5e-3, amin])
     z = 1. / a - 1.
     D1 = np.asarray(background.growth_factor(z))
     assert np.all(np.isfinite(D1)) and np.all(D1 > 0.)
