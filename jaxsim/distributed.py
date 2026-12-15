@@ -445,11 +445,12 @@ def _pp_kick(positions, velocities, factor, layout, ix, iy):
             boxcenter.append(layout.boxcenter)
             coordinates.append(sources[:, axis])
             park.append(layout.boxcenter)
+    # On a single device there is no ghost, and no cell to skip: the parking point would be the box centre, where there are particles
     local = jnp.stack(coordinates, axis=-1)
     local = jnp.where(valid[:, None], local, jnp.asarray(park, dtype=local.dtype))
     del sources, coordinates
     forces = compute_shortrange_forces(local, boxsize, boxcenter, rsplit=layout.pp_rsplit * cellsize, rcut=rcut * cellsize,
-                                       softening=layout.pp_softening * cellsize, weight=cellsize**3, park=park, subdiv=layout.pp_subdiv)
+                                       softening=layout.pp_softening * cellsize, weight=cellsize**3, park=park if px * py > 1 else None, subdiv=layout.pp_subdiv)
     velocities = velocities + factor * forces[:nlocal]
     overflow = jnp.max(jnp.stack(overflow)) if overflow else jnp.asarray(-1, dtype='i4')
     return velocities, overflow
