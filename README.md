@@ -16,7 +16,7 @@ many.
 | `jaxsim.nbody` | particle-mesh solvers stepped in growth time: `bullfrog` and `fastpm`, optionally P3M |
 | `jaxsim.pp` | short-range particle-particle force of a P3M split, summed on the GPU (CUDA) |
 | `jaxsim.resample` | painting and reading on the GPU with jaxpower's CUDA kernels (cell-sorted runs, several meshes at once, read and kick in place), the particle-mesh force of `backend='cuda'` |
-| `jaxsim.distributed` | particle-mesh (and P3M) runs over many GPUs and nodes: pencil FFT, Lagrangian decomposition |
+| `jaxsim.distributed` | what `nbody` runs over many GPUs and nodes: pencil FFT, Lagrangian decomposition |
 | `jaxsim.pyramid` | multi-scale force: long range on a coarser mesh, short range solved on each device, so that a sharded run needs no global transform |
 | `jaxsim.ic` | Gaussian initial conditions, drawn directly in Fourier space |
 | `jaxsim.lensing` | full-sky convergence maps, accumulated shell by shell as a simulation steps |
@@ -179,17 +179,17 @@ global solve to `1 - T < 1e-5` and `1 - r < 1e-8` below half the Nyquist frequen
 ## Lensing
 
 `compute_convergence` returns the full-sky HEALPix map of one shell of the light cone. The map up to the source plane is the
-sum of those of the shells that the steps of `nbody` sweep, given by its `callback`:
+sum of those of the shells that the steps of `nbody` sweep, given by its `step_callback`:
 
 ```python
 from jaxsim import compute_convergence, nbody
 
 shells = []
 
-def callback(positions, *zrange):
+def step_callback(positions, *zrange):
     shells.append(compute_convergence(positions, zrange, zsource=0.35, background=background, boxsize=2000., nside=1024))
 
-nbody(mesh, background=background, a=1., nsteps=20, scan=False, callback=callback)
+nbody(mesh, background=background, a=1., nsteps=20, scan=False, step_callback=step_callback)
 convergence = sum(shells)
 ```
 
@@ -206,7 +206,7 @@ single precision, and the gather buffers of a painting are as large again. The k
   a slab and the particles that started in it. `halo_add` must cover the distance particles have
   moved out of their slab.
 - `scan=False` in `nbody`: the steps run in a Python loop of jitted calls with the state donated,
-  so the particle arrays are held once rather than twice; forward-only, and required by `callback`.
+  so the particle arrays are held once rather than twice; forward-only, and required by `step_callback`.
 - `with_velocity=False` in `lpt`: skips three FFTs and one particle-sized array.
 - `mattrs` in the scheme: solve the force on a coarser (or finer) mesh than the particle grid,
   `SimAttrs(mattrs=mesh.attrs.clone(meshsize=...))`.
@@ -271,7 +271,7 @@ module load cudatoolkit/13.0
 cmake -S . -B build -DCMAKE_CXX_COMPILER=g++ -DPython_EXECUTABLE=$(which python) && cmake --build build
 ```
 
-`jaxsim.distributed` runs the particle mesh over `P_x x P_y` GPUs, one process per GPU: particles
+Called under a sharding mesh, `nbody` runs over `P_x x P_y` GPUs, one process per GPU, with the pieces of `jaxsim.distributed`: particles
 never leave the device they were born on (a halo of `halo_add` cells absorbs their drift, checked every
 step), and the density is a sharded jaxpower mesh, with jaxpower's pencil transform and halo
 exchange. The scheme is the same `SimAttrs` as on one device, the particles come back in the same flat arrays
@@ -279,13 +279,13 @@ exchange. The scheme is the same `SimAttrs` as on one device, the particles come
 
 ```python
 from jaxpower import MeshAttrs, create_sharding_mesh, save
-from jaxsim import distributed, unravel_grid
+from jaxsim import distributed, nbody, unravel_grid
 
 mattrs = MeshAttrs(meshsize=density.shape, boxsize=1000., dtype='f4')  # density: numpy array, memory-mapped
 sharding_mesh = create_sharding_mesh((1, 4))  # slabs, the fastest on one node; e.g. (4, 4) on four
-mesh = distributed.distribute_mesh(density, mattrs, sharding_mesh)
-positions, velocities = distributed.nbody(mesh, sharding_mesh, background, a=0.5, nsteps=20)
 with sharding_mesh:
+    mesh = distributed.distribute_mesh(density, mattrs, sharding_mesh)
+    positions, velocities = nbody(mesh, background=background, a=0.5, nsteps=20)
     save('positions.h5', {'positions': unravel_grid(mattrs, positions)}, attrs=mattrs.__getstate__())
 ```
 

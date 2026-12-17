@@ -18,6 +18,7 @@ the freshly computed force in the kick,
 """
 
 import numbers
+import time
 from functools import partial
 import numpy as np
 import jax
@@ -204,6 +205,8 @@ def make_step(background, dgrowth, simattrs, solver: str='bullfrog', presorted: 
 # What `nbody` wants where a bare :class:`~jaxsim.SimAttrs` wants cic and no compensation, see the
 # `compensate` entry of its docstring. Applied only when the caller passes no scheme of their own.
 _pm_defaults = dict(resampler='tsc', compensate=True)
+# And over several devices: room for the particles to drift out of their block, and one force component at a time
+_distributed_defaults = dict(halo_add=32, low_memory=True)
 
 # The initial conditions `nbody` builds when handed a mesh, see its `mesh` entry. Not settings: to
 # start from anything else, displace the particles with `lpt` and pass the state in.
@@ -221,9 +224,9 @@ def _distribute_steps(nsteps, nsegments):
     return np.maximum(nsteps, 1)
 
 
-@jax.jit
+@partial(jax.jit, donate_argnums=(0,))
 def _unpermute(value, permutation):
-    """Put the particles back in their original order, ``permutation`` giving the original index of each."""
+    """Put the particles back in their original order, ``permutation`` giving the original index of each, ``value`` being donated."""
     return jnp.zeros_like(value).at[permutation].set(value, unique_indices=True)
 
 
@@ -234,15 +237,19 @@ def _take(value, order):
 
 
 def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=5,
-          solver: str='bullfrog', checkpoint: bool=True, scan: bool=True,
-          callback=None, simattrs=None, sort_every: int=4, **kwargs):
+          solver: str='bullfrog', checkpoint: bool=True, scan: bool=True, simattrs=None, sort_every: int=4,
+          step_callback=None, snapshot_callback=None, keep=None, timings=None, sync_every_step: bool=True, **kwargs):
     r"""
-    Run a particle-mesh simulation, from LPT initial conditions.
+    Run a particle-mesh simulation, from LPT initial conditions, on one device or several.
 
     The simulation is stepped uniformly in growth factor :math:`D_{1}`, from ``a_init`` to ``a``.
     Since the solvers are exact at second order in perturbation theory, they can be started
     at :math:`a_\mathrm{init} = 0` (the default, in which case the LPT initial conditions are trivial)
     --- except FastPM, which is only first order accurate, hence requires a non-zero starting time.
+
+    The run is distributed when the force mesh, ``simattrs.mattrs``, is sharded over several devices, i.e. when called under
+    ``with sharding_mesh:`` (see :func:`jaxpower.create_sharding_mesh` and :func:`jaxsim.distributed.distribute_mesh`).
+    It is then that of :mod:`jaxsim.distributed`: pencil Fourier transform, each device keeping the particles born in its block.
 
     Parameters
     ----------
@@ -253,13 +260,15 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
         From a mesh, the initial conditions are 2LPT read with cic --- cic because the particles
         are still on the mesh grid, where it reads a mesh *exactly* and anything wider would only
         smooth them, and second order because that is what both solvers are exact at.
+        Over several devices, they are built from the grid at :math:`a = 0` only, and the mesh values are deleted.
 
         Anything else is the caller's business: run :func:`~jaxsim.lpt.lpt`
         with the order and the :class:`~jaxsim.SimAttrs` of their choosing,
         and pass the displaced state ``(positions, velocities)`` here instead of a mesh. Then
         ``positions`` no longer applies, ``a_init`` says only *when* that state is --- where the
         stepping starts --- and the mesh the forces are solved on has to come from ``simattrs``,
-        particles carrying none of their own.
+        particles carrying none of their own. Over several devices, the particles of each device must be within
+        ``halo_add`` cells of its block, as the outputs of a distributed run.
     positions : jax.Array, default=None
         Lagrangian positions, when the initial conditions are built from a mesh. Defaults to the
         regular grid of the mesh, see :func:`~jaxsim.utils.generate_grid_positions`.
@@ -283,15 +292,7 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
         with ``checkpoint``, keeps the gradient memory independent of their number.
         If ``False``, they are run in a Python loop of jitted calls with the state donated,
         so that it is held once rather than twice, which matters for huge particle numbers.
-        Forward-only, and what ``callback`` requires.
-    callback : Callable, default=None
-        Called after each step, as ``callback(positions, z_start, z_end)``, with the redshifts the
-        step ran between. Requires ``scan = False``, since a scanned loop has no room for it. This is
-        how :func:`~jaxsim.lensing.compute_convergence` maps the light cone as the run proceeds.
-    sort_every : int, default=4
-        With ``backend='cuda'`` and ``scan=False``: the particles are kept sorted by cell, re-sorted every
-        ``sort_every`` steps (painting and reading are fastest on sorted particles; a few steps move them little),
-        and put back in the order of the Lagrangian grid for the outputs and the callback.
+        Forward-only, and what ``step_callback`` requires. Over several devices, the steps are always unscanned.
     simattrs : SimAttrs, dict, default=None
         Numerical scheme, see :class:`~jaxsim.SimAttrs`; keyword arguments update it, so
         ``resampler='pcs'`` and ``compensate=True`` are written inline as well as in a scheme.
@@ -304,25 +305,48 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
         A scheme passed in is the scheme that runs. The particle mesh wants 'tsc' and compensation
         where a bare :class:`~jaxsim.SimAttrs` wants cic and none (see its ``compensate``): those
         fill in when no scheme is given at all, so that ``nbody(mesh, ...)`` is accurate out of the
-        box, and are not imposed on a scheme that is given.
+        box, and are not imposed on a scheme that is given. Over several devices, so do ``halo_add=32``
+        and ``low_memory=True``.
 
         Its ``pp`` turns the run into a P3M one, see :mod:`~jaxsim.pp`: the mesh then solves only the
         long-range force, and the short range is summed over particle pairs on the GPU, from the scale
         factor ``pp.a_start`` on (0.2 by default: not from the start, see :class:`~jaxsim.PPAttrs`).
         That force converges only with many more steps than the handful a particle mesh needs:
         put them after ``a_start``, e.g. ``a=[0.2, 1.], nsteps=[5, 80]``.
+    sort_every : int, default=4
+        With ``backend='cuda'`` and ``scan=False``, or over several devices: the particles are kept sorted by cell, re-sorted every
+        ``sort_every`` steps (painting and reading are fastest on sorted particles; a few steps move them little),
+        and put back in the order of the Lagrangian grid for the outputs and the callbacks.
+    step_callback : Callable, default=None
+        Called after each step, as ``step_callback(positions, z_start, z_end)``, with the redshifts the
+        step ran between. Requires ``scan = False``, since a scanned loop has no room for it. This is
+        how :func:`~jaxsim.lensing.compute_convergence` maps the light cone as the run proceeds.
+        ``positions`` may be donated by the next step: use them within the call.
+    snapshot_callback : Callable, default=None
+        Called at each output, as ``snapshot_callback(isnapshot, positions, velocities)``, instead of returning the particles,
+        so that only one snapshot is held at a time.
+    keep : list, default=None
+        Indices of the outputs to return (or to pass to ``snapshot_callback``); default all. The others are not copied.
+    timings : list, default=None
+        If not ``None``, the (step index, seconds) of each step, the sort included, are appended to it (blocking after each step).
+    sync_every_step : bool, default=True
+        Over several devices: if ``True``, check after every step that the particles stay within the halo of their block (a device-to-host copy).
+        If ``False``, the check is made once at the end of each output segment, so that consecutive steps are dispatched without waiting for the host.
 
     Returns
     -------
     positions, velocities : jax.Array, or list of them
-        Positions, and velocities :math:`v = dx / dD_{1}`, one pair per requested scale factor.
+        Positions, and velocities :math:`v = dx / dD_{1}`, one pair per requested (and kept) scale factor;
+        ``None`` with ``snapshot_callback``. Over several devices, the arrays are of shape (N, 3), the particles of each device
+        in the order of its Lagrangian block, see :func:`jaxsim.utils.unravel_grid`.
     """
     assert solver in _alphas, 'unknown solver {}, choose from {}'.format(solver, list(_alphas))
     displaced = not isinstance(mesh, (RealMeshField, ComplexMeshField))
     # tsc and compensation are what the particle mesh wants where a bare SimAttrs wants cic and
     # none: its defaults, not an override --- a scheme the caller hands in wins
     if simattrs is None:
-        simattrs = dict(_pm_defaults, **kwargs)
+        sharded = not displaced and mesh.attrs.sharding_mesh.devices.size > 1
+        simattrs = {**_pm_defaults, **(_distributed_defaults if sharded else {}), **kwargs}
         kwargs = {}
     simattrs = SimAttrs(simattrs, **kwargs)
     # `simattrs.mattrs` is the force mesh, and the particle grid stands in for it when it says
@@ -330,6 +354,12 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
     if simattrs.mattrs is None:
         assert not displaced, 'particles carry no mesh: name the one the forces are solved on, simattrs=SimAttrs(mattrs=...)'
         simattrs = simattrs.clone(mattrs=mesh.attrs)
+    sharding_mesh = simattrs.mattrs.sharding_mesh
+    sharded = sharding_mesh.devices.size > 1
+    if sharded:  # the pencil decomposition of jaxsim.distributed, forward only
+        from . import distributed as _distributed
+        scan = False
+    assert step_callback is None or not scan, 'step_callback requires scan = False'
 
     scalar = np.ndim(a) == 0
     a = np.atleast_1d(a)
@@ -339,6 +369,9 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
     # Initial conditions, unless the caller has already displaced the particles themselves
     if displaced:
         state = tuple(mesh)
+    elif sharded:
+        assert positions is None and a_init == 0., 'over several devices, the initial conditions are built from the grid at a = 0: else, pass the displaced particles'
+        state = _distributed.initial_conditions(mesh if isinstance(mesh, RealMeshField) else mesh.c2r(), sharding_mesh)
     else:
         grid = positions is None
         if grid:
@@ -365,12 +398,21 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
             state = lpt(mesh, positions, background=background, a=a_init, order=_lpt_order, simattrs=lpt_simattrs)
         del positions
 
-    growth = background.growth_factor(1. / jnp.asarray(a_init) - 1.)  # at infinite redshift for a_init = 0
-    toret = []
-    permutation = None  # with backend='cuda', unscanned: the original index of each slot of the (sorted) state
-    # Compiled steps of the unscanned loop, per scheme and sorting: the step size is an argument, so that the segments do not recompile
+    # Unscanned, the state is kept sorted by cell (CUDA kernels): `permutation` gives the original index of each slot,
+    # `take` sorts a particle array, `untake` puts it back in the original order, both donating it
+    presorted = not scan and (sharded or simattrs.backend == 'cuda')
+    if sharded:
+        sort = partial(_distributed.sort_by_cell, simattrs=simattrs, sharding_mesh=sharding_mesh)
+        take = partial(_distributed.reorder, sharding_mesh=sharding_mesh)
+        untake = partial(_distributed.reorder, sharding_mesh=sharding_mesh, inverse=True)
+    else:
+        sort = jax.jit(lambda positions: _resample.sort_by_cell(positions, simattrs.mattrs, resampler=simattrs.resampler)[0])
+        take, untake = _take, _unpermute
+    # Compiled steps of the unscanned loop, per scheme: the step size is an argument, so that the segments do not recompile
     jitted_steps = {}
-    sort_order = jax.jit(lambda positions: _resample.sort_by_cell(positions, simattrs.mattrs, resampler=simattrs.resampler)[0])
+
+    growth = background.growth_factor(1. / jnp.asarray(a_init) - 1.)  # at infinite redshift for a_init = 0
+    outputs, permutation, istep_total = [], None, 0
     for isnapshot, (aa, nstep) in enumerate(zip(a, nsteps)):
         growth_stop = background.growth_factor(1. / aa - 1.)
         dgrowth = (growth_stop - growth) / nstep
@@ -381,6 +423,7 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
             growth_start = background.growth_factor(1. / simattrs.pp.a_start - 1.)
             nstep_pm = int(np.sum(np.asarray(growths) < np.asarray(growth_start) * (1. - 1e-9)))
             segments = [(simattrs.clone(pp=None), growths[:nstep_pm]), (simattrs, growths[nstep_pm:])]
+        overflows = []  # over several devices, without sync_every_step: checked at the end of the segment
         for segment_simattrs, segment_growths in segments:
             if len(segment_growths) == 0:
                 continue
@@ -389,42 +432,59 @@ def nbody(mesh, positions=None, background=None, a=1., a_init: float=0., nsteps=
                 if checkpoint:
                     step = jax.checkpoint(step)
                 state = jax.lax.scan(step, state, segment_growths)[0]
-            else:
-                # the whole step under one jit, with the state donated: XLA reuses the buffers of the
-                # mesh-sized temporaries within it, and the particle arrays are updated in place
-                cuda = segment_simattrs.backend == 'cuda'
-                key = (segment_simattrs, cuda)
-                if key not in jitted_steps:
-                    jitted_steps[key] = jax.jit(make_step(background, None, segment_simattrs, solver=solver, presorted=cuda), donate_argnums=(0,))
-                for istep in range(len(segment_growths)):
-                    if cuda and (permutation is None or istep % sort_every == 0):
-                        # The state is kept sorted by cell, re-sorted every few steps: no sort, gather or scatter in between.
-                        # One array at a time, each donated: in one jit both gathered arrays and both originals were alive at once
-                        # with the sort's temporaries, 62 bytes a particle, the peak of a whole run (1152^3 did not fit an A100)
-                        order = sort_order(state[0])
-                        state = tuple(_take(value, order) for value in state)
-                        permutation = order if permutation is None else _take(permutation, order)
-                    state = jitted_steps[key](state, segment_growths[istep], dgrowth)[0]
-                    if callback is not None:
-                        # the light cone is swept between the two ends of the step, in growth time
-                        stop = segment_growths[istep] + dgrowth
-                        callback(_unpermute(state[0], permutation), background.redshift_at_growth(segment_growths[istep]), background.redshift_at_growth(stop))
+                continue
+            for growth_step in segment_growths:
+                t0 = time.time()
+                if presorted and (permutation is None or istep_total % sort_every == 0):
+                    # The state is kept sorted by cell, re-sorted every few steps: no sort, gather or scatter in between.
+                    # One array at a time, each donated: in one jit both gathered arrays and both originals were alive at once
+                    # with the sort's temporaries, 62 bytes a particle, the peak of a whole run (1152^3 did not fit an A100)
+                    order = sort(state[0])
+                    state = tuple(take(value, order) for value in state)
+                    permutation = order if permutation is None else take(permutation, order)
+                if sharded:  # the coefficients of the step computed on the host, once for all devices
+                    alpha = float(_alphas[solver](background, growth_step, dgrowth))
+                    coefficients = jnp.asarray([dgrowth / 2., alpha, (1. - alpha) / (growth_step + dgrowth / 2.)], dtype=state[0].dtype)
+                    *state, overflow = _distributed.step(*state, coefficients, segment_simattrs, sharding_mesh)
+                    if sync_every_step:
+                        _distributed.check_overflow(overflow)
+                    else:
+                        overflows.append(overflow)
+                else:
+                    # the whole step under one jit, with the state donated: XLA reuses the buffers of the
+                    # mesh-sized temporaries within it, and the particle arrays are updated in place
+                    if segment_simattrs not in jitted_steps:
+                        jitted_steps[segment_simattrs] = jax.jit(make_step(background, None, segment_simattrs, solver=solver, presorted=presorted),
+                                                                 donate_argnums=(0,))
+                    state = jitted_steps[segment_simattrs](state, growth_step, dgrowth)[0]
+                if timings is not None:
+                    jax.block_until_ready(state)
+                    timings.append((istep_total, time.time() - t0))
+                if step_callback is not None:
+                    # the light cone is swept between the two ends of the step, in growth time
+                    step_positions = state[0] if permutation is None else untake(jnp.copy(state[0]), permutation)
+                    step_callback(step_positions, background.redshift_at_growth(growth_step), background.redshift_at_growth(growth_step + dgrowth))
+                istep_total += 1
+        if overflows:
+            _distributed.check_overflow(jnp.max(jnp.stack(overflows), axis=0))
         growth = growth_stop
+        if keep is not None and isnapshot not in keep:
+            continue
         # the steps of the next snapshot would donate --- hence delete --- the state we keep here
         last = isnapshot == len(a) - 1
-        if permutation is not None:  # back to the order of the Lagrangian grid
-            if last:  # one array at a time, the permuted one dropped as soon as it is copied: 12 bytes a particle, not 24
-                state, values = list(state), []
-                for index in range(len(state)):
-                    values.append(_unpermute(state[index], permutation))
-                    state[index] = None
-                toret.append(tuple(values))
-                state = permutation = None
-            else:
-                toret.append(tuple(_unpermute(value, permutation) for value in state))
+        values = [value if scan or last else jnp.copy(value) for value in state]
+        if last:
+            state = None
+        if permutation is not None:  # back to the order of the Lagrangian grid, one array at a time, each donated
+            values = [untake(value, permutation) for value in values]
+        if snapshot_callback is not None:
+            snapshot_callback(isnapshot, *values)
         else:
-            toret.append(tuple(state) if scan or last else tuple(jnp.copy(value) for value in state))
+            outputs.append(tuple(values))
+        del values  # with snapshot_callback, not held while the next snapshot runs
 
+    if snapshot_callback is not None:
+        return None
     if scalar:
-        return toret[0]
-    return toret
+        return outputs[0]
+    return outputs

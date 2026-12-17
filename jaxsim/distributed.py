@@ -5,7 +5,16 @@ and the CUDA kernels of jaxpower.
 The mesh is cut into pencils over a 2D grid of :math:`P_{x} \times P_{y}` devices (:func:`jaxpower.create_sharding_mesh`), and each device
 keeps the particles born in its block (Lagrangian decomposition). Forward only, with the spectral gradient, BullFrog or FastPM.
 
-The numerical scheme is a :class:`~jaxsim.SimAttrs`, as for :func:`jaxsim.nbody.nbody`. ``halo_add`` is the distance, in cells, that the particles
+These are the pieces of :func:`jaxsim.nbody.nbody`, which runs them when its force mesh is sharded over several devices:
+
+.. code-block:: python
+
+    sharding_mesh = create_sharding_mesh((1, 4))
+    with sharding_mesh:
+        mesh = distribute_mesh(density, mattrs, sharding_mesh)
+        positions, velocities = nbody(mesh, background=background, a=0.5, nsteps=20)
+
+The numerical scheme is a :class:`~jaxsim.SimAttrs`, as on one device. ``halo_add`` is the distance, in cells, that the particles
 may move out of their block. ``low_memory`` is to read the three force components one after the other. ``pyramid`` splits the force between a
 coarser mesh and a local one, with a Gaussian (``rsplit``, ``rcut``) rather than the B-splines of :mod:`~jaxsim.pyramid`. ``pp`` adds the pair force.
 The painting and reading always run on the CUDA kernels.
@@ -22,7 +31,6 @@ The painting and reading always run on the CUDA kernels.
 # At a = 0 (BullFrog) the particles sit on the mesh nodes with the velocity -grad nabla^-2 delta, read exactly there, as in jaxsim.nbody.
 
 import math
-import time
 from functools import partial
 
 import numpy as np
@@ -36,7 +44,6 @@ from jaxpower.resamplers import get_resampler
 from . import SimAttrs, kernels
 from . import resample as _resample
 from .pp import compute_shortrange_forces, longrange_kernel, get_scales
-from .nbody import _alphas, _distribute_steps, _pm_defaults
 from .utils import generate_grid_positions, ravel_grid
 
 
@@ -234,7 +241,7 @@ def step(positions, velocities, coefficients, simattrs, sharding_mesh):
     velocities : jax.Array
         Velocities, of shape (N, 3), donated.
     coefficients : jax.Array
-        Half drift, alpha and kick factor, see :func:`nbody`.
+        Half drift, alpha and kick factor, see :func:`jaxsim.nbody.nbody`.
     simattrs : SimAttrs
         Numerical scheme.
     sharding_mesh : jax.sharding.Mesh
@@ -415,101 +422,3 @@ def check_overflow(overflow):
         raise RuntimeError(f'particles left the halo of their block by {excess:.2f} cells: raise SimAttrs.halo_add')
     if ghosts > 0.:
         raise RuntimeError(f'P3M: {ghosts:.0f} ghost particles did not fit their buffer: raise PPAttrs.capacity')
-
-
-def nbody(mesh, sharding_mesh, background, a=1., nsteps=5, solver='bullfrog', simattrs=None, sort_every=4, callback=None, timings=None, keep=None,
-          sync_every_step=True, **kwargs):
-    r"""
-    Run a particle-mesh simulation from a = 0, as :func:`jaxsim.nbody.nbody` with ``backend='cuda'`` and ``scan=False``, over several devices.
-
-    Parameters
-    ----------
-    mesh : RealMeshField
-        Linear density contrast at a = 1, sharded over its first two axes, see :func:`distribute_mesh`. Its values are deleted.
-    sharding_mesh : jax.sharding.Mesh
-        Device mesh, see :func:`jaxpower.create_sharding_mesh`.
-    background : Background
-        Background cosmology.
-    a : float, list, default=1.
-        Output scale factor(s).
-    nsteps : int, list, default=5
-        Number of steps per output.
-    solver : str, default='bullfrog'
-        'bullfrog' or 'fastpm'.
-    simattrs : SimAttrs, dict, default=None
-        Numerical scheme, updated by the keyword arguments. The force mesh ``mattrs`` defaults to that of ``mesh``. Without a scheme,
-        the defaults are 'tsc', ``compensate=True``, ``halo_add=32`` and ``low_memory=True``.
-        With ``pp``, the steps are P3M from the scale factor ``pp.a_start`` on, plain particle-mesh before.
-    sort_every : int, default=4
-        Number of steps between two sorts of the particles by cell.
-    callback : callable, default=None
-        If not ``None``, ``callback(isnapshot, positions, velocities)`` is called at each output, instead of returning the particles
-        (the state is then not copied).
-    timings : list, default=None
-        If not ``None``, the (step index, seconds) of each step, the sort included, are appended to it (blocking after each step).
-    keep : list, default=None
-        Indices of the outputs to return (or to pass to ``callback``); default all. The others are not copied.
-    sync_every_step : bool, default=True
-        If ``True``, check the halo overflow (a device-to-host copy) and time each step after every step.
-        If ``False``, the overflows stay on the devices and are checked once at the end of each output segment, without per-step timing,
-        so that consecutive steps are dispatched without waiting for the host.
-
-    Returns
-    -------
-    outputs : list
-        (positions, velocities) of each output, empty with ``callback``; a single tuple if ``a`` is a scalar. The arrays are of shape (N, 3),
-        the particles of each device in the order of its Lagrangian block, see :func:`jaxsim.utils.unravel_grid`.
-    """
-    alpha_fun = _alphas[solver]
-    scalar = np.ndim(a) == 0
-    a = np.atleast_1d(a)
-    nsteps = _distribute_steps(nsteps, len(a))
-    simattrs = SimAttrs(dict(_pm_defaults, halo_add=32, low_memory=True) if simattrs is None else simattrs, **kwargs)
-    if simattrs.mattrs is None:
-        simattrs = simattrs.clone(mattrs=mesh.attrs)
-    simattrs_pm = simattrs.clone(pp=None)
-    growth_pp = float(background.growth_factor(1. / simattrs.pp.a_start - 1.)) if simattrs.pp and simattrs.pp.a_start > 0. else 0.
-    growth = 0.  # growth factor at a = 0
-    state = initial_conditions(mesh, sharding_mesh)
-    permutation, istep_total, outputs = None, 0, []
-    for isnapshot, (anext, nstep) in enumerate(zip(a, nsteps)):
-        growth_next = float(background.growth_factor(1. / anext - 1.))
-        dgrowth = (growth_next - growth) / nstep
-        overflows = []
-        for istep in range(nstep):
-            growth_step = growth + dgrowth * istep
-            alpha = float(alpha_fun(background, growth_step, dgrowth))
-            factor = (1. - alpha) / (growth_step + dgrowth / 2.)
-            coefficients = jnp.asarray([dgrowth / 2., alpha, factor], dtype=state[0].dtype)
-            t0 = time.time()
-            if permutation is None or istep_total % sort_every == 0:
-                # Sort the particles of each device by cell. permutation gives the current order from the Lagrangian one
-                order = sort_by_cell(state[0], simattrs, sharding_mesh)
-                state = [reorder(value, order, sharding_mesh) for value in state]
-                permutation = order if permutation is None else reorder(permutation, order, sharding_mesh)
-            simattrs_step = simattrs if growth_step >= growth_pp * (1. - 1e-9) else simattrs_pm
-            *state, overflow = step(*state, coefficients, simattrs_step, sharding_mesh)
-            if sync_every_step:
-                if timings is not None:
-                    jax.block_until_ready(state)
-                    timings.append((istep_total, time.time() - t0))
-                check_overflow(overflow)
-            else:
-                overflows.append(overflow)
-            istep_total += 1
-        if overflows:  # deferred check: the largest overflow of the segment
-            check_overflow(jnp.max(jnp.stack(overflows), axis=0))
-        growth = growth_next
-        last = isnapshot == len(a) - 1
-        if keep is not None and isnapshot not in keep:
-            continue
-        values = [reorder(value if last else jnp.copy(value), permutation, sharding_mesh, inverse=True) for value in state]
-        if last:
-            state = permutation = None
-        if callback is not None:
-            callback(isnapshot, *values)
-        else:
-            outputs.append(tuple(values))
-    if scalar and callback is None:
-        return outputs[0]
-    return outputs

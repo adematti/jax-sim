@@ -40,10 +40,10 @@ def compute_convergence(positions, zrange, zsource: float=0.35, background=None,
 
         shells = []
 
-        def callback(positions, *zrange):
+        def step_callback(positions, *zrange):
             shells.append(compute_convergence(positions, zrange, zsource=0.35, background=background, boxsize=2000., nside=1024))
 
-        nbody(mesh, background=background, a=1., nsteps=20, scan=False, callback=callback)
+        nbody(mesh, background=background, a=1., nsteps=20, scan=False, step_callback=step_callback)
         convergence = sum(shells)
 
     Parameters

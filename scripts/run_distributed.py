@@ -41,7 +41,7 @@ if int(os.getenv('SLURM_NTASKS', '1')) > 1:
 from jax.experimental import multihost_utils
 
 from jaxpower import MeshAttrs, create_sharding_mesh, save
-from jaxsim import Background, PPAttrs, SimAttrs, distributed, unravel_grid
+from jaxsim import Background, PPAttrs, SimAttrs, distributed, nbody, unravel_grid
 
 
 def log(*args):
@@ -146,8 +146,9 @@ def main():
         log('saved {} in {:.1f} s'.format(filename, save_times[-1]))
 
     t0 = time.time()
-    distributed.nbody(mesh, sharding_mesh, background, a=args.a, nsteps=args.nsteps, solver=args.solver, simattrs=simattrs, sort_every=args.sort_every,
-                      callback=callback, timings=None if args.no_sync else timings, keep=keep, sync_every_step=not args.no_sync)
+    with sharding_mesh:
+        nbody(mesh, background=background, a=args.a, nsteps=args.nsteps, solver=args.solver, simattrs=simattrs, sort_every=args.sort_every,
+              snapshot_callback=callback, timings=None if args.no_sync else timings, keep=keep, sync_every_step=not args.no_sync)
     time_run = time.time() - t0  # writing the outputs included
     peak = max(device.memory_stats()['peak_bytes_in_use'] for device in jax.local_devices())
     peak = float(np.max(multihost_utils.process_allgather(np.array([peak], dtype='f8'))))

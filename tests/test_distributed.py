@@ -87,9 +87,10 @@ def main():
     from cosmoprimo.fiducial import AbacusSummit
     background = Background(AbacusSummit(0, engine='class'), mass='cb')
     a = [0.3, 0.5]
-    out = distributed.nbody(distributed.distribute_mesh(delta * 0.3, attrs, sharding_mesh), sharding_mesh, background, a=a, nsteps=[3, 3], simattrs=simattrs)
     from jaxpower import RealMeshField
     from jaxsim import nbody
+    with sharding_mesh:
+        out = nbody(distributed.distribute_mesh(delta * 0.3, attrs, sharding_mesh), background=background, a=a, nsteps=[3, 3], simattrs=simattrs)
     with jax.default_device(jax.local_devices()[0]):
         mesh = RealMeshField(jnp.asarray(delta * 0.3), attrs=attrs)
         ref = nbody(mesh, background=background, a=a, nsteps=[3, 3], scan=False, simattrs=SimAttrs(mattrs=attrs, resampler='tsc', compensate=True, backend='cuda'))
