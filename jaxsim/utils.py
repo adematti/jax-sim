@@ -12,6 +12,42 @@ from jax.sharding import PartitionSpec as P
 from jaxpower import MeshAttrs, ParticleField
 
 
+# Sharding mesh without axes. The code that runs on the block of one device, inside jax.shard_map, enters it, so that jaxpower transforms
+# that block on its device rather than with the pencil transform over the current sharding mesh
+local_sharding_mesh = jax.sharding.Mesh(np.empty((), dtype=object), ())
+
+
+def get_block_attrs(mattrs: MeshAttrs, sharding_mesh, halo: int=0):
+    """
+    Return the attributes of the mesh of the current device, inside :func:`jax.shard_map` over ``sharding_mesh``: its block of ``mattrs``,
+    with ``halo`` cells on each side along the axes sharded over several devices.
+
+    Parameters
+    ----------
+    mattrs : MeshAttrs
+        Attributes of the whole mesh.
+    sharding_mesh : jax.sharding.Mesh
+        Device mesh.
+    halo : int, default=0
+        Number of halo cells.
+
+    Returns
+    -------
+    mattrs : MeshAttrs
+    """
+    ndim = len(mattrs.meshsize)
+    ndevices = np.array(sharding_mesh.devices.shape + (1,) * (ndim - sharding_mesh.devices.ndim))
+    meshsize = np.asarray(mattrs.meshsize)
+    block = meshsize // ndevices
+    # the box size and center may be traced (attributes of a mesh passed through jit), the mesh size is static
+    cellsize = jnp.asarray(mattrs.boxsize, dtype=float) / meshsize
+    index = jnp.stack([jax.lax.axis_index(name) for name in sharding_mesh.axis_names] + [0] * (ndim - sharding_mesh.devices.ndim))
+    size = block + 2 * halo * (ndevices > 1)
+    # the block and its halo have the same center
+    boxcenter = jnp.asarray(mattrs.boxcenter, dtype=float) + (index * block + (block - meshsize) / 2.) * cellsize
+    return mattrs.clone(meshsize=size, boxsize=size * cellsize, boxcenter=boxcenter)
+
+
 def unravel_grid(mattrs: MeshAttrs, value, meshsize=None):
     r"""
     Take a per-particle array back to the Lagrangian grid its particles were generated on.

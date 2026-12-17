@@ -22,12 +22,12 @@ class _Attrs(object):
         elif attrs is None:
             attrs = {}
         elif not isinstance(attrs, dict):
-            raise ValueError('{} takes an instance, a dict, or nothing, not {}'.format(self.__class__.__name__, attrs))
+            raise ValueError(f'{self.__class__.__name__} takes an instance, a dict, or nothing, not {attrs}')
         names = [field.name for field in fields(self)]
         values = dict(attrs, **kwargs)
         unknown = [name for name in values if name not in names]
         if unknown:
-            raise ValueError('unknown setting(s) {}, choose from {}'.format(unknown, names))
+            raise ValueError(f'unknown setting(s) {unknown}, choose from {names}')
         for name, value in values.items():
             object.__setattr__(self, name, value)
 
@@ -47,33 +47,18 @@ class _Attrs(object):
 @dataclass(frozen=True, init=False, eq=False)
 class PyramidAttrs(_Attrs):
     """
-    Settings of the multi-scale force solve, see :mod:`~jaxsim.pyramid`.
+    Settings of the two-mesh force split, see :mod:`~jaxsim.pyramid`.
 
     Parameters
     ----------
     levels : int, default=0
-        Number of halvings of the resolution for the long range solve, 0 for a single global solve
-        (2, i.e. a four times coarser mesh, is FlowPM's default).
-    halo : int, default=16
-        Halo in cells of the local short range solve.
-    order : int, default=6
-        B-spline order of the reduction between levels.
-    antialias : int, default=2
-        Anti-aliasing order of that reduction.
-    local : bool, default=None
-        Whether to solve the short range on each device separately. Defaults to ``True``
-        when the mesh is sharded, which is the point of the scheme.
+        Number of halvings of the resolution of the mesh solving the long range of the force, 0 for a single mesh.
     rsplit : float, default=1.25
-        For :mod:`~jaxsim.distributed`, which splits the force with a Gaussian, as :class:`PPAttrs`, and uses ``levels``, ``rsplit``
-        and ``rcut`` only: scale of the split, in cells of the coarse mesh.
+        Scale of the Gaussian split of the potential, in cells of the coarse mesh.
     rcut : float, default=4.5
-        For :mod:`~jaxsim.distributed`, reach of the short-range force, in units of ``rsplit``.
+        Reach of the short-range force, in units of ``rsplit``: the depth of the halo of the local solve on a sharded mesh.
     """
     levels: int = 0
-    halo: int = 16
-    order: int = 6
-    antialias: int = 2
-    local: bool | None = None
     rsplit: float = 1.25
     rcut: float = 4.5
 
@@ -111,7 +96,7 @@ class PPAttrs(_Attrs):
         plain particle-mesh steps, on the unfiltered potential. Starting the pair force at a = 0
         loses power on intermediate scales (6-8% at k = 0.3 h/Mpc against AbacusSummit).
     capacity : float, default=1.3
-        For :mod:`~jaxsim.distributed`, size of the buffers of particles received from the neighbouring devices, relative to their
+        On a sharded mesh, size of the buffers of particles received from the neighbouring devices, relative to their
         number in a uniform distribution.
     """
     rsplit: float = 0.75
@@ -150,8 +135,8 @@ class SimAttrs(_Attrs):
     interlacing : int, default=1
         Number of interlaced grids the particles are painted to, 1 meaning none.
     halo_add : int, default=0
-        Extra halo cells when painting a sharded mesh, on top of the resampler's own:
-        it must cover the distance particles have moved out of the slab they are stored in.
+        On a sharded mesh, largest distance, in cells, of the particles of a device out of its block, on top of the resampler's own
+        reach: each device keeps the particles born in its block, which move out of it.
     gradient_order : int, default=None
         Order of the finite-difference gradient (and Hessian) kernels, ``None`` for the spectral ones.
     laplace_order : int, default=None
@@ -159,7 +144,7 @@ class SimAttrs(_Attrs):
     smoothing : float, default=0.
         Gaussian smoothing radius applied to the potential.
     pyramid : PyramidAttrs, int, dict, default=None
-        Multi-scale force solve, see :class:`PyramidAttrs`. A bare number is its number of levels.
+        Two-mesh force split of :func:`~jaxsim.nbody.nbody`, see :class:`PyramidAttrs`. A bare number is its number of levels.
     pp : PPAttrs, bool, dict, default=None
         Short-range particle-particle force of :func:`~jaxsim.nbody.nbody`, see :class:`PPAttrs`:
         ``None`` (or ``False``) for a pure particle-mesh run, ``True`` for the default P3M settings.
@@ -168,9 +153,9 @@ class SimAttrs(_Attrs):
         jaxpower's ``paint`` and ``read``, which run jaxpower's CUDA kernels on the GPU (when its extension is built;
         differentiable once, in reverse mode) and JAX otherwise. With 'cuda' they are the same kernels driven by
         :mod:`~jaxsim.resample`, on particles kept sorted by cell, the force read and kicked into the velocities in
-        place: the same force, forward only, on one device, without interlacing or smoothing.
+        place: the same force, forward only, without interlacing or smoothing, on one device or sharded over several.
     low_memory : bool, default=False
-        With ``backend='cuda'``, and in :mod:`~jaxsim.distributed`, solve the force one component at a time, which takes less memory and more time.
+        With ``backend='cuda'``, solve the force one component at a time, which takes less memory and more time.
     """
     mattrs: MeshAttrs = None
     resampler: str | Callable = 'cic'
@@ -209,9 +194,8 @@ from .background import Background
 from .lpt import lpt, compute_forces, compute_potential
 from .nbody import nbody, make_step, alpha_bullfrog, alpha_fastpm
 from .utils import generate_grid_positions, ravel_grid, unravel_grid, rsd_positions, velocity_to_peculiar, paint, read
-from .pyramid import reduce_mesh, expand_mesh, iter_pyramid_forces
 from .ic import generate_gaussian_mesh
 from .lensing import compute_convergence
-from . import kernels, pp
+from . import kernels, pp, pyramid, resample
 
 __version__ = '0.0.1'

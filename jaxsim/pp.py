@@ -19,8 +19,10 @@ import math
 import numpy as np
 import jax
 from jax import numpy as jnp
+from jax.sharding import PartitionSpec as P
 
 from . import kernels
+from .utils import local_sharding_mesh
 
 
 def shortrange_factor(r, rsplit: float, softening: float=0.):
@@ -110,21 +112,29 @@ def longrange_kernel(rsplit: float):
     return kernels.gaussian(radius=math.sqrt(2.) * rsplit)
 
 
+def get_cellsize(mattrs):
+    """
+    Return the cell size of the mesh ``mattrs`` that sets the force split scales given in cells: the side of a cubic cell,
+    the geometric mean of the sides otherwise, as a Python float.
+    """
+    # from boxsize and meshsize, which stay concrete under jit (mattrs.cellsize does not)
+    cellsize = (np.asarray(mattrs.boxsize, dtype='f8') / np.asarray(mattrs.meshsize)).tolist()
+    # a Python float, weakly typed: a numpy float64 would promote single-precision meshes under x64
+    if all(size == cellsize[0] for size in cellsize):
+        return cellsize[0]
+    return math.prod(cellsize)**(1. / len(cellsize))
+
+
 def get_scales(simattrs):
     """
     Return the split scale, the range and the softening of the pair force in physical units, from the settings
-    ``simattrs.pp``, given in cells of the (cubic) force mesh ``simattrs.mattrs``.
+    ``simattrs.pp``, given in cells of the force mesh ``simattrs.mattrs`` (see :func:`get_cellsize`).
 
     Returns
     -------
     rsplit, rcut, softening : float
     """
-    # from boxsize and meshsize, which stay concrete under jit (mattrs.cellsize does not)
-    cellsize = np.asarray(simattrs.mattrs.boxsize, dtype='f8') / np.asarray(simattrs.mattrs.meshsize)
-    if not np.allclose(cellsize, cellsize[0], rtol=1e-6):
-        raise ValueError('the force split needs cubic cells, got cell sizes {}'.format(cellsize))
-    # a Python float, weakly typed: a numpy float64 would promote single-precision meshes under x64
-    cellsize = float(cellsize[0])
+    cellsize = get_cellsize(simattrs.mattrs)
     rsplit = simattrs.pp.rsplit * cellsize
     return rsplit, simattrs.pp.rcut * rsplit, simattrs.pp.softening * cellsize
 
@@ -195,22 +205,22 @@ def compute_shortrange_forces(positions, boxsize, boxcenter=0., rsplit: float=1.
         forces = jax.lax.map(chunk_forces, padded.reshape(nchunks, chunksize, 3)).reshape(-1, 3)[:size]
         return (norm * forces).astype(dtype)
     if backend != 'cuda':
-        raise ValueError('unknown backend {}, choose from [\'cuda\', \'direct\']'.format(backend))
+        raise ValueError(f'unknown backend {backend}, choose from [\'cuda\', \'direct\']')
 
     from jaxpower.mesh import get_sharding_mesh
     from . import _cuda
     if _cuda is None:
         raise RuntimeError('jaxsim was installed without its CUDA extension: use backend=\'direct\'')
     if get_sharding_mesh().axis_names:
-        raise NotImplementedError('the short-range force runs on one device: shard with jaxsim.distributed instead')
+        raise NotImplementedError('compute_shortrange_forces runs on one device: on sharded particles, call compute_pp_forces')
     if dtype not in [np.dtype('f4'), np.dtype('f8')]:
-        raise ValueError('positions must be float32 or float64, got {}'.format(dtype))
+        raise ValueError(f'positions must be float32 or float64, got {dtype}')
     # the neighbour cells, of side rcut / subdiv
     nchain = np.floor(boxsize / (rcut / subdiv)).astype('i8')
     if np.any(nchain < 2 * subdiv + 1):
-        raise ValueError('rcut = {} is too large for the box {}: the chaining mesh must be {:d} cells wide at least'.format(rcut, boxsize, 2 * subdiv + 1))
+        raise ValueError(f'rcut = {rcut} is too large for the box {boxsize}: the chaining mesh must be {2 * subdiv + 1:d} cells wide at least')
     if np.prod(nchain) >= 2**31:
-        raise ValueError('the chaining mesh {} is too large'.format(nchain))
+        raise ValueError(f'the chaining mesh {nchain} is too large')
     # particles wrapped into the box (the kernel finds the periodic image of a cell by shifting it by the box size)
     offset = jnp.asarray(boxcenter - boxsize / 2., dtype=dtype)
     boxsize_array = jnp.asarray(boxsize, dtype=dtype)
@@ -241,12 +251,94 @@ def compute_shortrange_forces(positions, boxsize, boxcenter=0., rsplit: float=1.
     return jnp.zeros_like(forces).at[order].set(jnp.asarray(norm, dtype=dtype) * forces, unique_indices=True)
 
 
-def compute_pp_forces(positions, simattrs, backend: str='cuda'):
+def compute_pp_forces(positions, simattrs, backend: str='cuda', return_overflow: bool=False):
     """
     Return the short-range force on each particle, with the settings ``simattrs.pp`` on the force mesh
     ``simattrs.mattrs``, the complement of the long-range force of that mesh. See :func:`compute_shortrange_forces`.
+
+    On a mesh sharded over several devices, the particles of a device must be at most ``simattrs.halo_add`` cells out of its block.
+    Each device receives the particles of its neighbours within the pair range of these (ghost particles, in buffers of fixed size,
+    see :class:`~jaxsim.PPAttrs`), and sums the pairs of its own particles.
+
+    Parameters
+    ----------
+    positions : jax.Array
+        Positions, of shape (N, 3).
+    simattrs : SimAttrs
+        Numerical scheme.
+    backend : str, default='cuda'
+        'cuda' or 'direct', see :func:`compute_shortrange_forces`. Only 'cuda' on a sharded mesh.
+    return_overflow : bool, default=False
+        If ``True``, also return the largest number of ghost particles beyond their buffer (> 0 if a buffer was too small, -1 on one device).
+
+    Returns
+    -------
+    forces : jax.Array
+    overflow : jax.Array, optional
     """
     rsplit, rcut, softening = get_scales(simattrs)
     mattrs = simattrs.mattrs
-    return compute_shortrange_forces(positions, mattrs.boxsize, mattrs.boxcenter, rsplit=rsplit, rcut=rcut,
-                                     softening=softening, backend=backend)
+    sharding_mesh = mattrs.sharding_mesh
+    if not sharding_mesh.axis_names:
+        forces = compute_shortrange_forces(positions, mattrs.boxsize, mattrs.boxcenter, rsplit=rsplit, rcut=rcut,
+                                           softening=softening, backend=backend)
+        return (forces, jnp.asarray(-1, dtype='i4')) if return_overflow else forces
+
+    # A device needs the particles of its block, which may have moved out of it by halo_add cells, and those within the pair range of them.
+    # Python floats, weakly typed: numpy scalars would promote single-precision arrays under x64
+    names = sharding_mesh.axis_names
+    meshsize = mattrs.meshsize.tolist()
+    boxsize, boxcenter = (np.asarray(value, dtype='f8').tolist() for value in (mattrs.boxsize, mattrs.boxcenter))
+    cellsize = [size / nmesh for size, nmesh in zip(boxsize, meshsize)]
+    ndevices = list(sharding_mesh.devices.shape) + [1] * (len(meshsize) - sharding_mesh.devices.ndim)
+    width = [nmesh // ndevice * size for nmesh, ndevice, size in zip(meshsize, ndevices, cellsize)]
+    reach = [simattrs.halo_add * size + rcut for size in cellsize]
+    sharded = [ndevice > 1 for ndevice in ndevices]
+    for axis in range(len(meshsize)):
+        # one image per ghost: the reach of both sides must not overlap the box, nor, with 2 devices, the block,
+        # the lower and upper neighbours being then the same device
+        if sharded[axis] and not (width[axis] + 2 * reach[axis] <= boxsize[axis] and (ndevices[axis] > 2 or 2 * reach[axis] <= width[axis])):
+            raise ValueError(f'P3M: blocks too thin for the pair reach ({reach[axis] / cellsize[axis]:.1f} cells) along axis {axis:d}')
+    # volume carried by a particle
+    weight = math.prod(boxsize) / positions.shape[0]
+
+    def get_coordinate(positions, axis):
+        # coordinate along a sharded axis, from the start of the block of this device, at the nearest periodic image
+        start = boxcenter[axis] - boxsize[axis] / 2. + jax.lax.axis_index(names[axis]) * width[axis]
+        coordinate = positions[:, axis] - start.astype(positions.dtype)
+        return coordinate - boxsize[axis] * jnp.floor((coordinate - (width[axis] - boxsize[axis]) / 2.) / boxsize[axis])
+
+    def compute_block(positions):
+        # ghost particles come from the neighbours along x, then along y, which carries the diagonals. The buffers have a fixed size,
+        # and used tells which of their slots hold a particle
+        sources, used, overflow = positions, jnp.ones(positions.shape[0], dtype=bool), [jnp.asarray(-1, dtype='i4')]
+        for axis, (name, size) in enumerate(zip(names, sharding_mesh.devices.shape)):
+            if size == 1: continue
+            capacity = math.ceil(simattrs.pp.capacity * reach[axis] / width[axis] * sources.shape[0]) + 1024
+            coordinate = get_coordinate(sources, axis)
+            received = [(sources, used)]
+            for direction, send in [(1, coordinate >= width[axis] - reach[axis]), (-1, coordinate < reach[axis])]:
+                send &= used
+                count = jnp.sum(send, dtype='i4')
+                overflow.append(count - capacity)
+                ghosts = sources[jnp.nonzero(send, size=capacity, fill_value=0)[0]], jnp.arange(capacity) < count
+                received.append(jax.lax.ppermute(ghosts, name, perm=[(index, (index + direction) % size) for index in range(size)]))
+            sources, used = (jnp.concatenate(values) for values in zip(*received))
+
+        # The pair sum runs on a local box, periodic as the kernel wants it. Along a sharded axis, it spans the block +- (reach + 6 pair ranges), wide
+        # enough that nothing wraps. Unused ghost slots are parked 3 pair ranges beyond the reach, in a chaining cell no particle visits and whose
+        # threads return at once (all piled on one point, they made that cell quadratic: a 1152^3 P3M run over 4 GPUs took > 20 min)
+        coordinates, local_boxsize, local_boxcenter, park = [sources[:, axis] for axis in range(3)], list(boxsize), list(boxcenter), list(boxcenter)
+        for axis in range(len(meshsize)):
+            if not sharded[axis]: continue
+            coordinates[axis] = get_coordinate(sources, axis)
+            local_boxsize[axis], local_boxcenter[axis] = width[axis] + 2. * (reach[axis] + 6. * rcut), width[axis] / 2.
+            park[axis] = width[axis] + reach[axis] + 3. * rcut
+        coordinates = jnp.where(used[:, None], jnp.stack(coordinates, axis=-1), jnp.asarray(park, dtype=positions.dtype))
+        with local_sharding_mesh:
+            forces = compute_shortrange_forces(coordinates, local_boxsize, local_boxcenter, rsplit=rsplit, rcut=rcut, softening=softening,
+                                               weight=weight, park=park, backend=backend)
+        return forces[:positions.shape[0]], jax.lax.pmax(jnp.max(jnp.stack(overflow)), names)
+
+    forces, overflow = jax.shard_map(compute_block, mesh=sharding_mesh, in_specs=P(names), out_specs=(P(names), P()), check_vma=False)(positions)
+    return (forces, overflow) if return_overflow else forces

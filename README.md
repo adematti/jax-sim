@@ -14,10 +14,9 @@ many.
 | `jaxsim.background` | `Background`, a [cosmoprimo](https://github.com/cosmodesi/cosmoprimo) `DefaultBackground` extended with the growth factors of second and third order, integrated on its very grid with its very solver |
 | `jaxsim.lpt` | Lagrangian perturbation theory to first (Zel'dovich), second and third order, and the mesh force |
 | `jaxsim.nbody` | particle-mesh solvers stepped in growth time: `bullfrog` and `fastpm`, optionally P3M |
-| `jaxsim.pp` | short-range particle-particle force of a P3M split, summed on the GPU (CUDA) |
-| `jaxsim.resample` | painting and reading on the GPU with jaxpower's CUDA kernels (cell-sorted runs, several meshes at once, read and kick in place), the particle-mesh force of `backend='cuda'` |
-| `jaxsim.distributed` | what `nbody` runs over many GPUs and nodes: pencil FFT, Lagrangian decomposition |
-| `jaxsim.pyramid` | multi-scale force: long range on a coarser mesh, short range solved on each device, so that a sharded run needs no global transform |
+| `jaxsim.pp` | short-range particle-particle force of a P3M split, summed on the GPU (CUDA), with ghost particles from the neighbouring devices on a sharded mesh |
+| `jaxsim.resample` | painting and reading on the GPU with jaxpower's CUDA kernels (cell-sorted runs, several meshes at once, read and kick in place), the particle-mesh force of `backend='cuda'`, on one device or sharded |
+| `jaxsim.pyramid` | two-mesh force split: long range on a coarser mesh, short range solved on each device, so that the fine mesh is never transformed globally |
 | `jaxsim.ic` | Gaussian initial conditions, drawn directly in Fourier space |
 | `jaxsim.lensing` | full-sky convergence maps, accumulated shell by shell as a simulation steps |
 | `jaxsim.kernels` | Fourier-space kernels (gradient, Hessian, Laplace, inverse Laplace, smoothing), spectral or finite-difference (order 2 or 4), e.g. `mesh.apply(kernels.gradient(mesh.attrs, axis=0))` |
@@ -168,13 +167,13 @@ a mesh of `N` real Gaussians is *permuted* onto the `N` modes, one number per de
 following `rg2cgh` of [montecosmo](https://github.com/hsimonfroy/montecosmo), written here for a mesh
 of any dimension and any (odd included) size.
 
-## Multi-scale force
+## Two-mesh force
 
-`pyramid=2` in the settings solves the long range on a mesh four times coarser and the short range on
-the input mesh, high-passed so that the two do not overlap. Sharded, the short range is solved
-*locally* on each device: the fine mesh is never transformed globally. The two agree with a single
-global solve to `1 - T < 1e-5` and `1 - r < 1e-8` below half the Nyquist frequency
-(`tests/test_pyramid.py`).
+`pyramid=2` in the settings of `nbody` (`backend='cuda'`) splits the potential with a Gaussian, as P3M does: the long range,
+`exp(-k^2 r_s^2) phi`, on a mesh four times coarser, the short range, `(1 - exp(-k^2 r_s^2)) phi`, on the force mesh.
+Sharded, the short range is solved *locally* on each device, on its block and a halo as deep as the reach of the force
+(`rcut` split scales) plus the drift of its particles: the fine mesh is never transformed globally.
+`r_s` is `PyramidAttrs.rsplit` cells of the coarse mesh (`tests/test_sharded_nbody.py`).
 
 ## Lensing
 
@@ -203,8 +202,8 @@ single precision, and the gather buffers of a painting are as large again. The k
 
 - **sharding**: run under `srun -n 4`, with `jax.distributed.initialize()` and jaxpower's
   `create_sharding_mesh()`. Meshes and particles are split along the first two axes; each device owns
-  a slab and the particles that started in it. `halo_add` must cover the distance particles have
-  moved out of their slab.
+  a block and the particles that started in it. `halo_add` must cover the distance particles have
+  moved out of their block.
 - `scan=False` in `nbody`: the steps run in a Python loop of jitted calls with the state donated,
   so the particle arrays are held once rather than twice; forward-only, and required by `step_callback`.
 - `with_velocity=False` in `lpt`: skips three FFTs and one particle-sized array.
@@ -271,20 +270,23 @@ module load cudatoolkit/13.0
 cmake -S . -B build -DCMAKE_CXX_COMPILER=g++ -DPython_EXECUTABLE=$(which python) && cmake --build build
 ```
 
-Called under a sharding mesh, `nbody` runs over `P_x x P_y` GPUs, one process per GPU, with the pieces of `jaxsim.distributed`: particles
-never leave the device they were born on (a halo of `halo_add` cells absorbs their drift, checked every
-step), and the density is a sharded jaxpower mesh, with jaxpower's pencil transform and halo
+Called under a sharding mesh, `nbody` runs over `P_x x P_y` GPUs, one process per GPU. Every function it calls takes sharded
+inputs, as jaxpower's `paint` and `read` do: particles never leave the device they were born on (a halo of `halo_add` cells absorbs
+their drift, checked every step), and the density is a sharded jaxpower mesh, with jaxpower's pencil transform and halo
 exchange. The scheme is the same `SimAttrs` as on one device, the particles come back in the same flat arrays
-(`unravel_grid` puts them on the Lagrangian grid), and `jaxpower.save` writes them in parallel:
+(`unravel_grid` puts them on the Lagrangian grid), and `jaxpower.save` writes them in parallel. Any mesh size and box size, cells
+need not be cubic:
 
 ```python
-from jaxpower import MeshAttrs, create_sharding_mesh, save
-from jaxsim import distributed, nbody, unravel_grid
+from jaxpower import MeshAttrs, RealMeshField, create_sharding_mesh, save
+from jaxpower.mesh import scatter_array
+from jaxsim import nbody, unravel_grid
 
 mattrs = MeshAttrs(meshsize=density.shape, boxsize=1000., dtype='f4')  # density: numpy array, memory-mapped
 sharding_mesh = create_sharding_mesh((1, 4))  # slabs, the fastest on one node; e.g. (4, 4) on four
 with sharding_mesh:
-    mesh = distributed.distribute_mesh(density, mattrs, sharding_mesh)
+    # each process reads the blocks of its own devices
+    mesh = RealMeshField(scatter_array(density, mpiroot=None), attrs=mattrs)
     positions, velocities = nbody(mesh, background=background, a=0.5, nsteps=20)
     save('positions.h5', {'positions': unravel_grid(mattrs, positions)}, attrs=mattrs.__getstate__())
 ```
@@ -390,7 +392,6 @@ python tests/test_lpt.py          # Zel'dovich and second order, RSD
 python tests/test_lpt3.py         # third order, against a converged particle mesh
 python tests/test_nbody.py        # the solvers, and that one BullFrog step is 2LPT
 python tests/test_ic.py           # initial conditions drawn directly in Fourier space
-python tests/test_pyramid.py      # the multi-scale force solve
 python -m pytest tests/test_resample.py tests/test_pp.py   # CUDA kernels, P3M (one GPU)
 python scripts/compare_spectra.py --meshsize 256 --boxsize 500 --output spectra.png
 ```
@@ -399,8 +400,7 @@ Two of them need several processes:
 
 ```bash
 srun -n 4 python tests/test_sharded_basics.py
-srun -n 4 python tests/test_pyramid_sharded.py
-srun -n 4 python tests/test_distributed.py    # against the one-device CUDA path
+srun -n 4 python tests/test_sharded_nbody.py    # forces (PM, two-mesh, P3M) and nbody against one device
 ```
 
 At NERSC, run them inside an interactive allocation, with the cosmodesi stack sourced and the local

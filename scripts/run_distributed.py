@@ -1,5 +1,5 @@
 """
-Run a particle-mesh (or P3M) simulation over several GPUs and nodes with :mod:`jaxsim.distributed`, one process per GPU,
+Run a particle-mesh (or P3M) simulation over several GPUs and nodes with :func:`jaxsim.nbody` on a sharded mesh, one process per GPU,
 from AbacusSummit initial conditions or any linear density on a mesh, one particle per cell.
 
 The initial conditions are either a published AbacusSummit density (``ic_dens_N<N>.asdf``), converted once to a
@@ -40,8 +40,9 @@ if int(os.getenv('SLURM_NTASKS', '1')) > 1:
     jax.distributed.initialize()
 from jax.experimental import multihost_utils
 
-from jaxpower import MeshAttrs, create_sharding_mesh, save
-from jaxsim import Background, PPAttrs, SimAttrs, distributed, nbody, unravel_grid
+from jaxpower import MeshAttrs, RealMeshField, create_sharding_mesh, save
+from jaxpower.mesh import scatter_array
+from jaxsim import Background, PPAttrs, SimAttrs, nbody, unravel_grid
 
 
 def log(*args):
@@ -113,7 +114,7 @@ def main():
     boxsize = args.boxsize or boxsize
     assert boxsize is not None, 'give --boxsize'
     mattrs = MeshAttrs(meshsize=density.shape, boxsize=boxsize, dtype='f4')
-    simattrs = SimAttrs(mattrs=mattrs, resampler='tsc', compensate=True, halo_add=args.halo, low_memory=not args.read_all,
+    simattrs = SimAttrs(mattrs=mattrs, resampler='tsc', compensate=True, halo_add=args.halo, low_memory=not args.read_all, backend='cuda',
                         pyramid=dict(levels=args.levels, rsplit=args.rsplit), pp=PPAttrs(a_start=args.pp_from) if args.pp else None)
     devices = None
     if args.devices is not None:
@@ -127,7 +128,8 @@ def main():
     background = Background(AbacusSummit(args.cosmology, engine='class'), mass='cb')  # AbacusSummit treats neutrinos as smooth
 
     t0 = time.time()
-    mesh = distributed.distribute_mesh(density, mattrs, sharding_mesh)
+    # each process reads the blocks of its own devices from the memory-mapped density
+    mesh = RealMeshField(scatter_array(density, sharding_mesh=sharding_mesh, mpiroot=None), attrs=mattrs)
     jax.block_until_ready(mesh)
     time_ic = time.time() - t0
     timings, filenames, save_times = [], [], []

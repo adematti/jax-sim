@@ -83,10 +83,6 @@ def iter_forces(mesh, positions=None, simattrs=None, **kwargs):
     See :func:`compute_forces` for parameters.
     """
     simattrs = SimAttrs(simattrs, **kwargs)
-    if simattrs.pyramid:  # long range on a coarser mesh, short range here, see :mod:`~jaxsim.pyramid`
-        from .pyramid import iter_pyramid_forces  # here, since pyramid imports this module
-        yield from iter_pyramid_forces(mesh, positions, simattrs)
-        return
     if positions is None:  # the mesh is then the positions themselves
         assert not isinstance(mesh, (RealMeshField, ComplexMeshField)), 'provide positions where to read the force'
         positions = mesh
