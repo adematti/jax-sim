@@ -152,14 +152,6 @@ class SimAttrs(_Attrs):
     pp : PPAttrs, bool, dict, default=None
         Short-range particle-particle force of :func:`~jaxsim.nbody.nbody`, see :class:`PPAttrs`:
         ``None`` (or ``False``) for a pure particle-mesh run, ``True`` for the default P3M settings.
-    backend : str, default='jax'
-        Painting and reading of the particle-mesh force of :func:`~jaxsim.nbody.nbody`. With 'jax' they are
-        jaxpower's ``paint`` and ``read``, which run jaxpower's CUDA kernels on the GPU (when its extension is built;
-        differentiable once, in reverse mode) and JAX otherwise. With 'cuda' they are the same kernels driven by
-        :mod:`~jaxsim.resample`, on particles kept sorted by cell, the force read and kicked into the velocities in
-        place: the same force, forward only, without interlacing or smoothing, on one device or sharded over several.
-    low_memory : bool, default=False
-        With ``backend='cuda'``, solve the force one component at a time, which takes less memory and more time.
     """
     mattrs: MeshAttrs = None
     resampler: str | Callable = 'cic'
@@ -171,8 +163,6 @@ class SimAttrs(_Attrs):
     smoothing: float = 0.
     pyramid: PyramidAttrs = PyramidAttrs()
     pp: PPAttrs | None = None
-    backend: str = 'jax'
-    low_memory: bool = False
 
     def __init__(self, attrs=None, **kwargs):
         super().__init__(attrs, **kwargs)
@@ -200,6 +190,6 @@ from .nbody import nbody, make_step, alpha_bullfrog, alpha_fastpm
 from .utils import generate_grid_positions, ravel_grid, unravel_grid, rsd_positions, velocity_to_peculiar, paint, read
 from .ic import generate_gaussian_mesh
 from .lensing import compute_convergence
-from . import kernels, pp, pyramid, resample
+from . import kernels, pp, pyramid
 
 __version__ = '0.0.1'

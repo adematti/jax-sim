@@ -23,13 +23,14 @@ import jax
 from jax import numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from jaxpower import RealMeshField, iter_gradient
-from jaxpower.mesh import pad_halo, exchange_halo, next_fft_size
+from jaxpower import RealMeshField
+from jaxpower.mesh import pad_halo, exchange_halo, get_block_attrs, next_fft_size
 from jaxpower.resamplers import get_resampler
 
-from . import kernels, resample
+from . import utils
+from .lpt import iter_forces
 from .pp import get_cellsize, longrange_kernel
-from .utils import get_block_attrs, local_sharding_mesh
+from .utils import local_sharding_mesh
 
 
 def get_shortrange_halo(simattrs):
@@ -53,7 +54,7 @@ def get_shortrange_halo(simattrs):
     return halo
 
 
-def compute_pyramid_forces(positions, simattrs, method: str='sorted', kick=None):
+def compute_pyramid_forces(positions, simattrs, kick=None):
     r"""
     Compute the force :math:`-\nabla \nabla^{-2} \delta` at the particle positions, split between the force mesh ``simattrs.mattrs`` and a mesh
     ``2**simattrs.pyramid.levels`` times coarser.
@@ -64,8 +65,6 @@ def compute_pyramid_forces(positions, simattrs, method: str='sorted', kick=None)
         Particle positions, of shape (N, 3). On a sharded mesh, those of a device at most ``simattrs.halo_add`` cells out of its block.
     simattrs : SimAttrs
         Numerical scheme, with ``pyramid``.
-    method : str, default='sorted'
-        Painting method, see :func:`jaxsim.resample.compute_forces`.
     kick : tuple, default=None
         ``(velocities, alpha, factor)``: return ``alpha * velocities + factor * forces`` instead.
 
@@ -89,38 +88,38 @@ def compute_pyramid_forces(positions, simattrs, method: str='sorted', kick=None)
         return value - longrange(value, kvec)
 
     shortrange.kind = longrange.kind
-    kwargs = dict(resampler=simattrs.resampler, compensate=simattrs.compensate, low_memory=simattrs.low_memory)
     if kick is None:
         kick = (jnp.zeros_like(positions), jnp.zeros((), dtype=positions.dtype), jnp.ones((), dtype=positions.dtype))
     velocities, alpha, factor = kick
 
     sharding_mesh = mattrs.sharding_mesh
     if not sharding_mesh.axis_names:
-        velocities = resample.compute_forces(positions, mattrs, method=method, kick=(velocities, alpha, factor), filters=[shortrange], **kwargs)
+        # On one device, the short range is solved periodically on the force mesh
+        for axis, force in enumerate(iter_forces(positions, simattrs=simattrs, filters=[shortrange])):
+            velocities = velocities.at[..., axis].set(alpha * velocities[..., axis] + factor * force)
     else:
         halo = get_shortrange_halo(simattrs)
+        # The mesh painted by each device, with its halo, is given to the solve of the short range: its windows are deconvolved there
         windows = [get_resampler(simattrs.resampler).compensate] * 2 if simattrs.compensate else []
-        density = resample.paint(positions, mattrs, resampler=simattrs.resampler, runs=True, halo_add=simattrs.halo_add)
-        density = pad_halo(density.value * jnp.asarray(math.prod(mattrs.meshsize.tolist()) / positions.shape[0], dtype=density.dtype), halo_size=halo, sharding_mesh=sharding_mesh)[0]
-        density = exchange_halo(density, halo_size=halo, sharding_mesh=sharding_mesh)
+        density = utils.paint(positions, mattrs, normalize=True, resampler=simattrs.resampler, halo_add=simattrs.halo_add)
+        density = exchange_halo(pad_halo(density.value, halo_size=halo, sharding_mesh=sharding_mesh)[0], halo_size=halo, sharding_mesh=sharding_mesh)
 
         def kick_block(density, positions, velocities, alpha, factor):
-            block_attrs = get_block_attrs(mattrs, sharding_mesh, halo)
-            # local transforms of the block and its halo
+            block_attrs = get_block_attrs(mattrs, halo_size=halo, sharding_mesh=sharding_mesh)
+            # Local transforms and reads of the block and its halo
             with local_sharding_mesh:
-                potential = RealMeshField(density, attrs=block_attrs).r2c()
-                for kernel in windows + [kernels.invlaplace(block_attrs), shortrange]:
-                    potential = potential.apply(kernel)
-                for axis, gradient in enumerate(iter_gradient(potential, lambda axis: kernels.gradient(block_attrs, axis))):
-                    velocities = resample.read_kick((-gradient.value)[None], positions, velocities, alpha, factor, block_attrs, resampler=simattrs.resampler, axis=axis)
+                block_simattrs = simattrs.clone(mattrs=block_attrs, halo_add=0)
+                for axis, force in enumerate(iter_forces(RealMeshField(density, attrs=block_attrs), positions, simattrs=block_simattrs, filters=windows + [shortrange])):
+                    velocities = velocities.at[..., axis].set(alpha * velocities[..., axis] + factor * force)
             return velocities
 
         names = sharding_mesh.axis_names
         velocities = jax.shard_map(kick_block, mesh=sharding_mesh, in_specs=(P(*names), P(names), P(names), P(), P()), out_specs=P(names),
                                    check_vma=False)(density, positions, velocities, alpha, factor)
-    # the velocities are already multiplied by alpha
+    # The long range on the coarse mesh, the velocities being already multiplied by alpha
     with jax.ensure_compile_time_eval():
         coarse_mattrs = mattrs.clone(meshsize=mattrs.meshsize // ratio)
-    velocities = resample.compute_forces(positions, coarse_mattrs, method=method, kick=(velocities, jnp.ones_like(alpha), factor), filters=[longrange],
-                                         halo_add=-(-simattrs.halo_add // ratio), **kwargs)
+    coarse_simattrs = simattrs.clone(mattrs=coarse_mattrs, halo_add=-(-simattrs.halo_add // ratio))
+    for axis, force in enumerate(iter_forces(positions, simattrs=coarse_simattrs, filters=[longrange])):
+        velocities = velocities.at[..., axis].add(factor * force)
     return velocities

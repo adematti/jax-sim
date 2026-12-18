@@ -74,7 +74,7 @@ def compute_potential(mesh, simattrs=None, **kwargs):
     return toret
 
 
-def iter_forces(mesh, positions=None, simattrs=None, **kwargs):
+def iter_forces(mesh, positions=None, simattrs=None, filters=(), **kwargs):
     r"""
     Yield the components of :math:`-\nabla \nabla^{-2} \delta`, read at input positions, one at a time.
 
@@ -88,6 +88,8 @@ def iter_forces(mesh, positions=None, simattrs=None, **kwargs):
         assert painted, 'provide positions where to read the force'
         positions = mesh
     potential = compute_potential(mesh, simattrs)
+    for kernel in filters:
+        potential = potential.apply(kernel)
     gradient_kernel = partial(kernels.gradient, potential.attrs, order=simattrs.gradient_order)
     # a force painted from positions is read back on the same interlaced grids; a mesh given as input was painted by no one
     interlacing = simattrs.interlacing if painted else 1
@@ -99,7 +101,7 @@ def iter_forces(mesh, positions=None, simattrs=None, **kwargs):
         yield utils.read(-gradient, positions, resampler=simattrs.resampler, interlacing=interlacing, halo_add=simattrs.halo_add)
 
 
-def compute_forces(mesh, positions=None, simattrs=None, **kwargs):
+def compute_forces(mesh, positions=None, simattrs=None, filters=(), **kwargs):
     r"""
     Return :math:`-\nabla \nabla^{-2} \delta`, read at input positions.
 
@@ -116,13 +118,15 @@ def compute_forces(mesh, positions=None, simattrs=None, **kwargs):
     simattrs : SimAttrs, dict, default=None
         Numerical scheme, see :class:`~jaxsim.SimAttrs`. Keyword arguments update it, so that
         ``compute_forces(mesh, positions, resampler='pcs')`` says all it needs to.
+    filters : list, default=()
+        Fourier kernels applied to the potential, such as the long-range kernel of a force split (:func:`jaxsim.pp.longrange_kernel`).
 
     Returns
     -------
     forces : jax.Array
         Array of shape ``(len(positions), ndim)``.
     """
-    return jnp.stack(list(iter_forces(mesh, positions, simattrs, **kwargs)), axis=-1)
+    return jnp.stack(list(iter_forces(mesh, positions, simattrs, filters=filters, **kwargs)), axis=-1)
 
 
 def lpt(mesh, positions=None, background=None, a: float=1., order: int=2, with_velocity: bool=True, simattrs=None, **kwargs):

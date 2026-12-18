@@ -10,42 +10,13 @@ from jax import numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from jaxpower import MeshAttrs, ParticleField
+from jaxpower.mesh import get_sharding_mesh, get_block_attrs
+from jaxpower.resamplers import get_resampler
 
 
 # Sharding mesh without axes. The code that runs on the block of one device, inside jax.shard_map, enters it, so that jaxpower transforms
 # that block on its device rather than with the pencil transform over the current sharding mesh
 local_sharding_mesh = jax.sharding.Mesh(np.empty((), dtype=object), ())
-
-
-def get_block_attrs(mattrs: MeshAttrs, sharding_mesh, halo: int=0):
-    """
-    Return the attributes of the mesh of the current device, inside :func:`jax.shard_map` over ``sharding_mesh``: its block of ``mattrs``,
-    with ``halo`` cells on each side along the axes sharded over several devices.
-
-    Parameters
-    ----------
-    mattrs : MeshAttrs
-        Attributes of the whole mesh.
-    sharding_mesh : jax.sharding.Mesh
-        Device mesh.
-    halo : int, default=0
-        Number of halo cells.
-
-    Returns
-    -------
-    mattrs : MeshAttrs
-    """
-    ndim = len(mattrs.meshsize)
-    ndevices = np.array(sharding_mesh.devices.shape + (1,) * (ndim - sharding_mesh.devices.ndim))
-    meshsize = np.asarray(mattrs.meshsize)
-    block = meshsize // ndevices
-    # the box size and center may be traced (attributes of a mesh passed through jit), the mesh size is static
-    cellsize = jnp.asarray(mattrs.boxsize, dtype=float) / meshsize
-    index = jnp.stack([jax.lax.axis_index(name) for name in sharding_mesh.axis_names] + [0] * (ndim - sharding_mesh.devices.ndim))
-    size = block + 2 * halo * (ndevices > 1)
-    # the block and its halo have the same center
-    boxcenter = jnp.asarray(mattrs.boxcenter, dtype=float) + (index * block + (block - meshsize) / 2.) * cellsize
-    return mattrs.clone(meshsize=size, boxsize=size * cellsize, boxcenter=boxcenter)
 
 
 def unravel_grid(mattrs: MeshAttrs, value, meshsize=None):
@@ -193,6 +164,80 @@ def read(mesh, positions, **kwargs):
     :meth:`jaxpower.RealMeshField.read`; a mesh in Fourier space is shifted to the interlaced grids before it is transformed back.
     """
     return mesh.read(positions, **kwargs)
+
+
+def sort_by_cell(positions, mattrs: MeshAttrs, resampler: str='tsc', halo_add: int=0):
+    """
+    Sort particles by the mesh node they are anchored to, which makes painting and reading faster. On a sharded mesh, the particles of each
+    device are sorted within the device.
+
+    Parameters
+    ----------
+    positions : jax.Array
+        Particle positions, of shape (N, 3).
+    mattrs : MeshAttrs
+        Mesh attributes.
+    resampler : str, default='tsc'
+        'cic', 'tsc' or 'pcs'.
+    halo_add : int, default=0
+        On a sharded mesh, largest distance in cells of the particles of a device out of its block.
+
+    Returns
+    -------
+    order : jax.Array
+        Indices that sort the particles, within each device.
+    positions : jax.Array
+        Sorted positions.
+    """
+    resampler_order = get_resampler(resampler).order
+
+    def sort_block(positions, mattrs):
+        meshsize = tuple(int(size) for size in mattrs.meshsize)
+        position_in_cells = (positions - mattrs.boxstart) / mattrs.cellsize
+        # the nearest node for odd orders, the node below for even orders, as the resampling kernels
+        anchor = jnp.round(position_in_cells) if resampler_order % 2 else jnp.floor(position_in_cells)
+        anchor = jnp.mod(anchor.astype('i4'), jnp.array(meshsize, dtype='i4'))
+        key = (anchor[:, 0] * meshsize[1] + anchor[:, 1]) * meshsize[2] + anchor[:, 2]
+        order = jax.lax.sort((key, jnp.arange(positions.shape[0], dtype='i4')), num_keys=1, is_stable=False)[1]
+        return order, positions[order]
+
+    sharding_mesh = mattrs.sharding_mesh
+    if not sharding_mesh.axis_names:
+        return sort_block(positions, mattrs)
+    names = sharding_mesh.axis_names
+    halo = halo_add + resampler_order
+    return jax.shard_map(lambda positions: sort_block(positions, get_block_attrs(mattrs, halo_size=halo, sharding_mesh=sharding_mesh)), mesh=sharding_mesh,
+                         in_specs=P(names), out_specs=(P(names), P(names)), check_vma=False)(positions)
+
+
+@partial(jax.jit, static_argnames=('inverse',), donate_argnums=(0,))
+def reorder(value, order, inverse: bool=False):
+    """
+    Reorder particles within each device.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Particle array, of shape (N, ...), donated.
+    order : jax.Array
+        Indices within each device, of shape (N,), see :func:`sort_by_cell`.
+    inverse : bool, default=False
+        If ``True``, put the particles ``value[order]`` back in the order of ``value``.
+
+    Returns
+    -------
+    value : jax.Array
+    """
+    def reorder_block(value, order):
+        if inverse:
+            return jnp.zeros_like(value).at[order].set(value, unique_indices=True)
+        return value[order]
+
+    sharding_mesh = get_sharding_mesh()
+    if not sharding_mesh.axis_names:
+        return reorder_block(value, order)
+    names = sharding_mesh.axis_names
+    return jax.shard_map(reorder_block, mesh=sharding_mesh, in_specs=(P(names), P(names)), out_specs=P(names), check_vma=False)(value, order)
 
 
 def rsd_positions(positions, velocities, attrs: MeshAttrs=None, background=None, a: float=1., los='z'):

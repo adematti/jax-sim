@@ -97,7 +97,6 @@ def main():
     parser.add_argument('--rsplit', type=float, default=1.25, help='two-mesh split scale, in coarse cells')
     parser.add_argument('--pp', action='store_true', help='P3M: pair sum for the short range')
     parser.add_argument('--pp-from', type=float, default=0.4, help='scale factor from which the steps are P3M')
-    parser.add_argument('--read-all', action='store_true', help='read and kick the three force components in one pass')
     parser.add_argument('--no-sync', action='store_true', help='no host synchronisation per step (overflow checked per segment, no per-step timings)')
     parser.add_argument('--output-dir', type=str, required=True, help='output directory')
     parser.add_argument('--name', type=str, default='jaxsim', help='prefix of the output files')
@@ -114,7 +113,7 @@ def main():
     boxsize = args.boxsize or boxsize
     assert boxsize is not None, 'give --boxsize'
     mattrs = MeshAttrs(meshsize=density.shape, boxsize=boxsize, dtype='f4')
-    simattrs = SimAttrs(mattrs=mattrs, resampler='tsc', compensate=True, halo_add=args.halo, low_memory=not args.read_all, backend='cuda',
+    simattrs = SimAttrs(mattrs=mattrs, resampler='tsc', compensate=True, halo_add=args.halo,
                         pyramid=dict(levels=args.levels, rsplit=args.rsplit), pp=PPAttrs(a_start=args.pp_from) if args.pp else None)
     devices = None
     if args.devices is not None:
@@ -157,7 +156,7 @@ def main():
     step_times = np.array([duration for _, duration in timings]) if timings else np.full(sum(args.nsteps), np.nan)
     info = dict(name=args.name, ic=args.ic, meshsize=density.shape[0], boxsize=boxsize, devices=list(devices), nprocesses=jax.process_count(),
                 a=args.a, nsteps=args.nsteps, solver=args.solver, halo=args.halo, sort_every=args.sort_every, levels=args.levels, rsplit=args.rsplit,
-                pp=args.pp, pp_from=args.pp_from, read_all=args.read_all, xla_flags=os.getenv('XLA_FLAGS', ''),
+                pp=args.pp, pp_from=args.pp_from, xla_flags=os.getenv('XLA_FLAGS', ''),
                 ic_blocks_s=time_ic, run_s=time_run, first_step_s=float(step_times[0]), step_median_s=float(np.median(step_times[1:])),
                 steps_sum_s=float(step_times.sum()), peak_gb=peak / 1e9, peak_bytes_per_particle=peak * jax.device_count() / density.size, save_s=save_times, outputs=filenames)
     log(json.dumps(info))

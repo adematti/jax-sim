@@ -15,7 +15,6 @@ many.
 | `jaxsim.lpt` | Lagrangian perturbation theory to first (Zel'dovich), second and third order, and the mesh force |
 | `jaxsim.nbody` | particle-mesh solvers stepped in growth time: `bullfrog` and `fastpm`, optionally P3M |
 | `jaxsim.pp` | short-range particle-particle force of a P3M split, summed on the GPU (CUDA), with ghost particles from the neighbouring devices on a sharded mesh |
-| `jaxsim.resample` | painting and reading on the GPU with jaxpower's CUDA kernels (cell-sorted runs, several meshes at once, read and kick in place), the particle-mesh force of `backend='cuda'`, on one device or sharded |
 | `jaxsim.pyramid` | two-mesh force split: long range on a coarser mesh, short range solved on each device, so that the fine mesh is never transformed globally |
 | `jaxsim.ic` | Gaussian initial conditions, drawn directly in Fourier space |
 | `jaxsim.lensing` | full-sky convergence maps, accumulated shell by shell as a simulation steps |
@@ -169,7 +168,7 @@ of any dimension and any (odd included) size.
 
 ## Two-mesh force
 
-`pyramid=2` in the settings of `nbody` (`backend='cuda'`) splits the potential with a Gaussian, as P3M does: the long range,
+`pyramid=2` in the settings of `nbody` splits the potential with a Gaussian, as P3M does: the long range,
 `exp(-k^2 r_s^2) phi`, on a mesh four times coarser, the short range, `(1 - exp(-k^2 r_s^2)) phi`, on the force mesh.
 Sharded, the short range is solved *locally* on each device, on its block and a halo as deep as the reach of the force
 (`rcut` split scales) plus the drift of its particles: the fine mesh is never transformed globally.
@@ -237,14 +236,10 @@ Hence the defaults of `nbody`: `resampler='tsc'`, `compensate=True`.
 
 ## GPU kernels and P3M
 
-Painting and reading are jaxpower's CUDA kernels on the GPU (`jaxpower.resamplers`, `backend='auto'`, when
-jaxpower is built with its extension), with either backend. `SimAttrs(backend='cuda')` drives them through
-`jaxsim.resample` (one device, forward only, spectral or finite-difference gradient): the same force as
-jaxpower's to round-off, and with `scan=False` `nbody` keeps the particles sorted by cell, re-sorted every
-`sort_every` steps, so that painting sums runs of particles in registers before its atomic adds and the
-force is read and kicked into the velocities in place. 576³ particles, 40 steps on one A100: 19.4 s with
-jaxpower's JAX paint / read (`backend='jax'` of `jaxpower.resamplers`), 4.9 s here. `low_memory=True` solves one force component at a time (54 bytes a
-particle over a run: 1024³ fits one 80 GB A100).
+Painting and reading are jaxpower's (`jaxpower.resamplers`), which run its CUDA kernels on the GPU when jaxpower is built with
+its extension. They are differentiable, and interlaced when `SimAttrs.interlacing > 1`. With `scan=False`, `nbody` keeps the particles
+sorted by cell, re-sorted every `sort_every` steps, which makes painting and reading faster. One step of 576³ particles at z = 0.5 with
+PCS on one A100 takes 0.21 s (0.49 s with 2 interlaced grids), with 3.1 GB of temporaries on top of the particles (7.7 GB interlaced).
 
 `SimAttrs(pp=True)` (or `pp=PPAttrs(...)`) turns the run into a P3M one: the mesh keeps the force
 filtered by `exp(-k² r_s²)`, `jaxsim.pp` sums the rest over pairs closer than `4.5 r_s` on a chaining
@@ -255,7 +250,7 @@ The default split `r_s = 0.75` cells is half the cost of Gadget's 1.25 for the s
 ```python
 from jaxsim import SimAttrs, PPAttrs, nbody
 
-simattrs = SimAttrs(mattrs=mesh.attrs, resampler='tsc', compensate=True, backend='cuda', pp=PPAttrs(a_start=0.4))
+simattrs = SimAttrs(mattrs=mesh.attrs, resampler='tsc', compensate=True, pp=PPAttrs(a_start=0.4))
 # 10 PM steps to a = 0.4, then 30 P3M steps to z = 0.5
 positions, velocities = nbody(mesh, background=background, a=[0.4, 0.667], nsteps=[10, 30], scan=False, simattrs=simattrs)[-1]
 ```
@@ -392,7 +387,7 @@ python tests/test_lpt.py          # Zel'dovich and second order, RSD
 python tests/test_lpt3.py         # third order, against a converged particle mesh
 python tests/test_nbody.py        # the solvers, and that one BullFrog step is 2LPT
 python tests/test_ic.py           # initial conditions drawn directly in Fourier space
-python -m pytest tests/test_resample.py tests/test_pp.py   # CUDA kernels, P3M (one GPU)
+python -m pytest tests/test_pp.py   # P3M (one GPU)
 python scripts/compare_spectra.py --meshsize 256 --boxsize 500 --output spectra.png
 ```
 
