@@ -147,7 +147,9 @@ def make_step(background, dgrowth, simattrs, solver: str='bullfrog', presorted: 
         return potential
 
     def get_force(potential, axis):
-        return -potential.apply(kernels.gradient(potential.attrs, axis, order=simattrs.gradient_order)).c2r()
+        force = -potential.apply(kernels.gradient(potential.attrs, axis, order=simattrs.gradient_order))
+        # kept in Fourier space for the interlaced read, which shifts it to each grid before transforming it back
+        return force if simattrs.interlacing > 1 else force.c2r()
 
     if simattrs.backend == 'cuda':
         unsupported = dict(gradient_order=simattrs.gradient_order not in [None, 2, 4], laplace_order=simattrs.laplace_order, smoothing=simattrs.smoothing,
@@ -189,7 +191,8 @@ def make_step(background, dgrowth, simattrs, solver: str='bullfrog', presorted: 
         potential = get_potential(positions)
         for axis in range(len(simattrs.mattrs.meshsize)):
             force = get_force(potential, axis=axis)
-            force = utils.read(force, positions, resampler=simattrs.resampler, halo_add=simattrs.halo_add)
+            # read back on the grids the density was painted to, see `SimAttrs.interlacing`
+            force = utils.read(force, positions, resampler=simattrs.resampler, interlacing=simattrs.interlacing, halo_add=simattrs.halo_add)
             if shortrange is not None:
                 force = force + shortrange[..., axis]
             value = alpha * velocities[..., axis] + factor * force

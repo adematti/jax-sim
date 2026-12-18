@@ -133,7 +133,11 @@ class SimAttrs(_Attrs):
         density is then shot noise dominated, which deconvolution amplifies into spurious forces
         (288^3 particles on a 576^3 force mesh give sigma(delta) = 6.8 instead of 1.1).
     interlacing : int, default=1
-        Number of interlaced grids the particles are painted to, 1 meaning none.
+        Number of interlaced grids the particles are painted to, 1 meaning none, each shifted by
+        ``i / interlacing`` cell along all axes. The aliased images of odd order then cancel (for 2 grids).
+        A force computed from painted particles is read back on the same grids (see :func:`~jaxsim.utils.read`),
+        with the same window as the painting: no particle acts on itself, and momentum is conserved.
+        Meshes given as input, as the linear density of the LPT, are read without interlacing.
     halo_add : int, default=0
         On a sharded mesh, largest distance, in cells, of the particles of a device out of its block, on top of the resampler's own
         reach: each device keeps the particles born in its block, which move out of it.

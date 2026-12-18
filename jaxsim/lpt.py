@@ -83,12 +83,20 @@ def iter_forces(mesh, positions=None, simattrs=None, **kwargs):
     See :func:`compute_forces` for parameters.
     """
     simattrs = SimAttrs(simattrs, **kwargs)
+    painted = not isinstance(mesh, (RealMeshField, ComplexMeshField))
     if positions is None:  # the mesh is then the positions themselves
-        assert not isinstance(mesh, (RealMeshField, ComplexMeshField)), 'provide positions where to read the force'
+        assert painted, 'provide positions where to read the force'
         positions = mesh
     potential = compute_potential(mesh, simattrs)
-    for gradient in iter_gradient(potential, partial(kernels.gradient, potential.attrs, order=simattrs.gradient_order)):
-        yield utils.read(-gradient, positions, resampler=simattrs.resampler, halo_add=simattrs.halo_add)
+    gradient_kernel = partial(kernels.gradient, potential.attrs, order=simattrs.gradient_order)
+    # a force painted from positions is read back on the same interlaced grids; a mesh given as input was painted by no one
+    interlacing = simattrs.interlacing if painted else 1
+    if interlacing > 1:  # the interlaced read shifts the force in Fourier space
+        gradients = (potential.apply(gradient_kernel(axis)) for axis in range(potential.attrs.ndim))
+    else:
+        gradients = iter_gradient(potential, gradient_kernel)
+    for gradient in gradients:
+        yield utils.read(-gradient, positions, resampler=simattrs.resampler, interlacing=interlacing, halo_add=simattrs.halo_add)
 
 
 def compute_forces(mesh, positions=None, simattrs=None, **kwargs):

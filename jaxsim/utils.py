@@ -177,6 +177,7 @@ def paint(positions, attrs: MeshAttrs, weights=None, normalize: bool=False,
     ``compensate`` deconvolves the painting window, as in :mod:`jaxpower`. A field that is read back
     at the very positions it was painted from carries the reading window too, and the solvers
     deconvolve that second one where they read it, see :func:`~jaxsim.lpt.compute_potential`.
+    ``interlacing`` (in ``kwargs``) paints to that many grids, shifted by ``i / interlacing`` cell, see :func:`read`.
     """
     toret = ParticleField(positions, weights, attrs=attrs).paint(resampler=resampler, compensate=compensate, **kwargs)
     if normalize:
@@ -186,7 +187,11 @@ def paint(positions, attrs: MeshAttrs, weights=None, normalize: bool=False,
 
 
 def read(mesh, positions, **kwargs):
-    """Read a mesh at positions of shape ``(N, ndim)``."""
+    """
+    Read a mesh, in configuration or in Fourier space, at positions of shape ``(N, ndim)``.
+    Keyword arguments, such as ``interlacing`` (the transpose of the interlaced painting of :func:`paint`), go to
+    :meth:`jaxpower.RealMeshField.read`; a mesh in Fourier space is shifted to the interlaced grids before it is transformed back.
+    """
     return mesh.read(positions, **kwargs)
 
 
